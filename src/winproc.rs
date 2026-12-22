@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::{HANDLE, STATUS_CONTROL_C_EXIT};
 use windows::Win32::System::Console::{
-    CONSOLE_MODE, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_PROCESSED_INPUT, GetConsoleCP,
-    GetConsoleMode, GetConsoleOutputCP, GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
+    CONSOLE_MODE, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT,
+    CTRL_SHUTDOWN_EVENT, ENABLE_PROCESSED_INPUT, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+    GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP,
+    SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
@@ -63,13 +64,34 @@ fn terminate(job: &OwnedHandle) {
 }
 
 unsafe extern "system" fn handle_console_event(event: u32) -> BOOL {
-    if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
-        return false.into();
+    let handled = match event {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => handle_interrupt(),
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => handle_closing(),
+        _ => false,
+    };
+    handled.into()
+}
+
+/// The window is being closed.  Let the main thread save what was modified, and end
+/// the program.  The system does that itself as soon as this returns, or when it has
+/// taken some five seconds.
+fn handle_closing() -> bool {
+    // The main thread may be waiting for a program.
+    if !handle_interrupt() {
+        return false;
     }
+    crate::nano::request_termination();
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Returns false when the event should do what it does by default: end nano.
+fn handle_interrupt() -> bool {
     match &mut *interrupt() {
         // While editing, ^C is just a key; what still arrives here must not
         // end the editor.  Outside of that, let it do so, as it always does.
-        Interrupt::Default => return crate::winio::terminal_is_active().into(),
+        Interrupt::Default => return crate::winio::terminal_is_active(),
         Interrupt::LeftToProgram => {}
         Interrupt::Cancels { job, cancelled } => {
             *cancelled = true;
@@ -78,7 +100,7 @@ unsafe extern "system" fn handle_console_event(event: u32) -> BOOL {
             }
         }
     }
-    true.into()
+    true
 }
 
 /// Let nano, instead of the system, decide what ^C does.

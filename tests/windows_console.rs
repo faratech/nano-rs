@@ -683,3 +683,53 @@ fn a_spell_check_can_be_cancelled() {
     editor.wait_for_file("file.txt", "Xone\r\n");
     editor.quit();
 }
+
+impl Editor {
+    /// Close the window, and check which emergency copy that leaves behind.
+    fn close_window(mut self, expected: Option<&str>) {
+        // This may wait for nano to end, and that waits for its output to be read.
+        drop(self.master.take());
+        let start = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "nano did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let copy = std::fs::read_to_string(self.folder.path().join("file.txt.save"));
+        assert_eq!(copy.ok().as_deref(), expected);
+        assert_eq!(std::fs::read_to_string(self.file()).unwrap(), "one\r\n");
+    }
+}
+
+#[test]
+fn closing_the_window_saves_what_was_modified() {
+    let editor = Setup::new("one\r\n").start();
+    editor.press(&["X"]);
+    editor.wait_for_text("Modified");
+    editor.close_window(Some("Xone\r\n"));
+
+    let editor = Setup::new("one\r\n").start();
+    editor.close_window(None);
+}
+
+#[test]
+fn closing_the_window_saves_also_at_a_prompt_and_during_a_command() {
+    let editor = Setup::new("one\r\n").start();
+    editor.press(&["X", "\x17"]);
+    editor.wait_for_text("Search");
+    editor.close_window(Some("Xone\r\n"));
+
+    for command in [
+        "ping -n 60 127.0.0.1",
+        "|ping -n 60 127.0.0.1",
+        "||ping -n 60 127.0.0.1",
+    ] {
+        let editor = Setup::new("one\r\n").start();
+        editor.press(&["X", EXECUTE, command, ENTER]);
+        editor.wait_for_text("Executing");
+        std::thread::sleep(Duration::from_millis(700));
+        editor.close_window(Some("Xone\r\n"));
+    }
+}
