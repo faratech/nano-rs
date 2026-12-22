@@ -52,9 +52,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends build-essential ncurses-dev
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/nano.tar.xz" \
-            https://ftp.gnu.org/gnu/nano/nano-7.2.tar.xz
+            https://ftp.gnu.org/gnu/nano/nano-9.4.tar.xz
           tar -xJ -C "$RUNNER_TEMP" -f "$RUNNER_TEMP/nano.tar.xz"
-          cd "$RUNNER_TEMP/nano-7.2"
+          cd "$RUNNER_TEMP/nano-9.4"
           ./configure --prefix="$RUNNER_TEMP/nano-ref" --disable-nls >/dev/null
           make -j2 >/dev/null
           make install >/dev/null

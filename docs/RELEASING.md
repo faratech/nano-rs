@@ -160,7 +160,7 @@ Windows install with no redistributable.
 nano-rs surfaces two distinct versions in `--version`:
 
 ```
- GNU nano, version 9.0.0                                   <- upstream compatibility
+ GNU nano, version 9.4                                     <- upstream compatibility
  nano-rs 0.0.1 (Rust port) — https://github.com/faratech/nano-rs   <- nano-rs release
 ```
 
@@ -180,10 +180,10 @@ resource); the upstream `GNU_NANO_VERSION` const is edited by hand only when
 rebasing onto a new GNU nano. Keep the tag equal to the crate version:
 
 ```sh
-python3 bump-version.py patch          # 9.0.0 -> 9.0.1
-python3 bump-version.py minor          # 9.0.0 -> 9.1.0
-python3 bump-version.py major          # 9.0.0 -> 10.0.0
-python3 bump-version.py --set 9.2.0    # set an exact version
+python3 bump-version.py patch          # 0.0.18 -> 0.0.19
+python3 bump-version.py minor          # 0.0.18 -> 0.1.0
+python3 bump-version.py major          # 0.0.18 -> 1.0.0
+python3 bump-version.py --set 0.2.0    # set an exact version
 python3 bump-version.py minor --dry-run  # preview without writing
 ```
 

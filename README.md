@@ -13,7 +13,7 @@ It started as a mechanical 1:1 transliteration of nano's C source — same files
 - **Hunted the parity bugs.** A focused audit pass eliminated **57 correctness-and-parity bugs** in one sweep — restoring C-style linked-list walks in the renderer, killing per-keystroke state lookups in hot paths, and replacing every "simplified" stub that diverged from nano's behavior.
 - **Made it small and portable.** A size pass shrank the optimized release binary **4.65× (2.63 MiB → ~580 KB)** with *all* features compiled in, and CI ships static musl Linux builds and native Windows MSVC builds with a built-in self-updater.
 
-The result is ~36k lines of Rust across 19 modules that track the C source one-to-one.
+The result is ~51k lines of Rust across 20 modules that track the C source. It follows **GNU nano 9.4**, including `set modernbindings`, `set arrowcolor` and `set newbuffer`; like upstream, it no longer writes files in the old Mac format.
 
 ## Quick start
 
@@ -51,7 +51,7 @@ cargo build --release                             # everything (default)
 | `libmagic` | Native libmagic syntax matching (off by default; requires system libmagic) |
 | `tiny` | Strip to the smallest editor (mirrors `--enable-tiny`) |
 
-Dependencies are deliberately few: `crossterm` (terminal I/O), `regex-lite`, `unicode-width`, and `libc`.
+Dependencies are deliberately few: `crossterm` (terminal I/O), `regex`, `unicode-width`, and `libc`.
 
 ## Platforms
 
@@ -80,6 +80,7 @@ The Rust modules mirror the C source file-for-file, so the [upstream nano intern
 | `winio.c` | `winio.rs` | Terminal I/O (crossterm) |
 | `move.c` | `move_.rs` | Cursor movement |
 | `text.c` · `cut.c` | `text.rs` · `cut.rs` | Editing, undo/redo, cut buffer |
+| `rcfile.c` · `color.c` | `rcfile.rs` · `color.rs` | nanorc parsing, syntax coloring |
 | `files.c` · `search.c` | `files.rs` · `search.rs` | File I/O & locking, search/replace |
 
 A few decisions that make the C semantics work in Rust:
@@ -88,6 +89,7 @@ A few decisions that make the C semantics work in Rust:
 - **Document as a linked list** — `Rc<RefCell<LineNode>>` with `Weak` back-pointers, walked the same way the C list is.
 - **Flag macros** — `ISSET!` / `SET!` / `UNSET!` / `TOGGLE!` stand in for the C bit-flag macros.
 - **crossterm replaces ncurses**, and `tr!(...)` stands in for gettext.
+- **The `regex` crate replaces `regcomp()`.** `posix_regex.rs` translates POSIX extended syntax, so existing nanorc files and searches keep their meaning. Two differences remain: of several alternatives that match at the same place the first one wins instead of the longest, and a pattern cannot contain back-references.
 
 Where Rust offers something safer for free, the port takes it: platform code is `#[cfg]`-gated, file APIs use `std::fs`, and sentinel return values become `Result`/`Option` — without changing nano's observable behavior, keybindings, or config format.
 
