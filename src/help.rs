@@ -677,7 +677,7 @@ pub fn wrap_help_text_into_buffer() {
 fn rebuild_help_after_resize() {
     crate::global::state_mut().openfile = None;
     wrap_help_text_into_buffer();
-    crate::winio::titlebar(None);
+    crate::winio::refresh_titlebar();
     crate::winio::bottombars(MHELP);
     crate::winio::edit_refresh();
 }
@@ -801,7 +801,7 @@ pub fn show_help() {
         let mut st = s.borrow_mut();
         st.title = Some(title.clone());
     });
-    titlebar(None);
+    titlebar(Some(&title));
 
     // Skip over the title to point at the start of the body text.
     let body_offset = HELP_TEXT.with(|ht| {
@@ -1048,6 +1048,9 @@ fn handle_unrecognized_input(kbinput: i32, function: Option<FuncPtr>) {
 
         #[cfg(feature = "mouse")]
         if kbinput == crate::winio::KEY_MOUSE_CODE {
+            // This handles a click on the shortcuts in the help lines.
+            let (mut row, mut column) = (0, 0);
+            crate::winio::get_mouseinput(&mut row, &mut column);
             return;
         }
 

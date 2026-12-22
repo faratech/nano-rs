@@ -608,6 +608,17 @@ pub fn die(msg: &str) -> ! {
 /* C: void window_init(void) */
 pub fn window_init() {
     winio::window_init();
+
+    // Set up the wrapping point, accounting for screen width when negative.
+    #[cfg(any(feature = "wrapping", feature = "justify"))]
+    with_state_mut(|s| {
+        let target = if s.fill <= 0 {
+            s.fill + s.midwin.cols as isize
+        } else {
+            s.fill
+        };
+        s.wrap_at = target.max(0) as usize;
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -668,8 +679,18 @@ pub fn print_opt(shortflag: &str, longflag: &str, description: &str) {
 // ---------------------------------------------------------------------------
 // usage — explain how to properly use nano and its command-line options
 // ---------------------------------------------------------------------------
+/// Let nano die silently, instead of panic, when the reader of its output (such
+/// as `head`) closes the pipe.  Rust ignores SIGPIPE at startup.
+fn restore_default_sigpipe() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 /* C: void usage(void) */
 pub fn usage() {
+    restore_default_sigpipe();
     println!("Usage: nano [OPTIONS] [[+LINE[,COLUMN]] FILE]...\n");
     #[cfg(not(feature = "tiny"))]
     {
@@ -933,6 +954,7 @@ pub fn usage() {
 // ---------------------------------------------------------------------------
 /* C: void version(void) */
 pub fn version() {
+    restore_default_sigpipe();
     println!(" GNU nano, version {}", GNU_NANO_VERSION);
     println!(
         " nano-rs {} (Rust port) \u{2014} https://github.com/faratech/nano-rs",
@@ -1030,6 +1052,7 @@ pub fn version() {
 /* C: void list_syntax_names(void) */
 #[cfg(feature = "color")]
 pub fn list_syntax_names() {
+    restore_default_sigpipe();
     println!("Available syntaxes:");
     // Iterate the linked list of syntaxes.
     // In a full port the SyntaxType list is in state.syntaxes.
@@ -1978,6 +2001,33 @@ pub fn inject(burst: &[u8]) {
     });
     if at_filebot {
         crate::utils::new_magicline();
+
+        let margin = state().margin;
+        #[cfg(feature = "color")]
+        let has_multiline_rules = with_state(|s| {
+            s.openfile
+                .as_ref()
+                .and_then(|of| of.syntax)
+                .is_some_and(|syntax| unsafe { (*syntax).multiscore > 0 })
+        });
+        #[cfg(not(feature = "color"))]
+        let has_multiline_rules = false;
+
+        // Show the new line's number, and give the line its coloring data.
+        if margin > 0 || has_multiline_rules {
+            let (new_line, is_visible) = with_state(|s| {
+                let of = s.openfile.as_ref().expect("an open buffer");
+                (
+                    of.filebot.clone(),
+                    of.cursor_row < s.editwinrows as isize - 1,
+                )
+            });
+            if let Some(line) = new_line
+                && is_visible
+            {
+                winio::update_line(&line, 0);
+            }
+        }
     }
 
     #[cfg(not(feature = "tiny"))]
@@ -2695,8 +2745,6 @@ pub fn nano_main() {
             let result = libc::setlocale(libc::LC_ALL, locale_str.as_ptr());
             if !result.is_null() {
                 // Try nl_langinfo(CODESET).
-                // On Linux nl_langinfo is available via libc.
-                #[cfg(target_os = "linux")]
                 {
                     let codeset = libc::nl_langinfo(libc::CODESET);
                     if !codeset.is_null() {
@@ -4267,57 +4315,28 @@ pub fn nano_main() {
                     s.refresh_needed = true;
                 });
             }
-
-            // Minibar display.
-            let (minibar, zero, lines, lastmsg) = with_state(|s| {
-                let lines = s.editwinrows + s.midwin.y as i32;
-                (
-                    s.flag_isset(MINIBAR),
-                    s.flag_isset(ZERO),
-                    lines,
-                    s.lastmessage,
-                )
-            });
-            if minibar && !zero && lines > 1 && lastmsg < MessageType::Remark {
-                winio::minibar();
-            } else {
-                // Constant cursor position display.
-                let (constant_show, lastmsg2, lines2, zero2, waiting) = with_state(|s| {
-                    let ln = s.editwinrows + s.midwin.y as i32;
-                    (
-                        s.flag_isset(CONSTANT_SHOW),
-                        s.lastmessage,
-                        ln,
-                        s.flag_isset(ZERO),
-                        winio::waiting_keycodes(),
-                    )
-                });
-                if constant_show
-                    && lastmsg2 == MessageType::Vacuum
-                    && lines2 > 1
-                    && !zero2
-                    && waiting == 0
-                {
-                    winio::report_cursor_position();
-                }
-            }
         }
+
+        // The number of rows of the whole screen, not of the edit window.
+        let lines = winio::screen_rows();
+        let (zero, lastmsg) = with_state(|s| (s.flag_isset(ZERO), s.lastmessage));
+
+        #[cfg(not(feature = "tiny"))]
+        let use_minibar = ISSET!(MINIBAR) && !zero && lines > 1 && lastmsg < MessageType::Remark;
         #[cfg(feature = "tiny")]
+        let use_minibar = false;
+
+        if use_minibar {
+            #[cfg(not(feature = "tiny"))]
+            winio::minibar();
+        } else if ISSET!(CONSTANT_SHOW)
+            && lastmsg == MessageType::Vacuum
+            && lines > 1
+            && !zero
+            && winio::waiting_keycodes() == 0
         {
-            let (constant_show, lastmsg, lines, zero, waiting) = with_state(|s| {
-                let ln = s.editwinrows;
-                (
-                    s.flag_isset(CONSTANT_SHOW),
-                    s.lastmessage,
-                    ln,
-                    s.flag_isset(ZERO),
-                    winio::waiting_keycodes(),
-                )
-            });
-            if constant_show && lastmsg == MessageType::Vacuum && lines > 1 && !zero && waiting == 0
-            {
-                winio::report_cursor_position();
-            }
+            // Show the cursor position only when there is no message.
+            winio::report_cursor_position();
         }
 
         state_mut().as_an_at = true;
@@ -4350,10 +4369,7 @@ pub fn nano_main() {
         }
 
         // Refresh display.
-        let (refresh_needed, lines, lastmsg) = with_state(|s| {
-            let ln = s.editwinrows;
-            (s.refresh_needed, ln, s.lastmessage)
-        });
+        let (refresh_needed, lastmsg) = with_state(|s| (s.refresh_needed, s.lastmessage));
         if (refresh_needed && lines > 1) || (lines == 1 && lastmsg <= MessageType::Hush) {
             winio::edit_refresh();
         } else {
@@ -4363,21 +4379,19 @@ pub fn nano_main() {
         // Barless mode: ZERO flag handling.
         #[cfg(not(feature = "tiny"))]
         {
-            let (zero, lastmsg, editwinrows, lines) = with_state(|s| {
-                let ln = s.editwinrows + s.midwin.y as i32;
-                (s.flag_isset(ZERO), s.lastmessage, s.editwinrows, ln)
-            });
+            let (zero, lastmsg, editwinrows) =
+                with_state(|s| (s.flag_isset(ZERO), s.lastmessage, s.editwinrows));
             if zero && lastmsg > MessageType::Hush {
                 let cursor_row =
                     with_state(|s| s.openfile.as_ref().map(|of| of.cursor_row).unwrap_or(0));
                 if cursor_row == (editwinrows - 1) as isize && lines > 1 {
                     winio::edit_scroll(FORWARD);
-                    // wnoutrefresh(midwin) — flush happens in edit_refresh
                 }
-                // wredrawln(footwin, 0, 1) — simplified; refresh screen.
+                winio::redraw_status_message();
                 winio::place_the_cursor();
             } else if zero && lastmsg > MessageType::Vacuum {
-                // wredrawln(midwin, editwinrows-1, 1) — simplified.
+                winio::redraw_bottom_edit_row();
+                winio::place_the_cursor();
             }
         }
 

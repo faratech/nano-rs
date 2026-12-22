@@ -915,7 +915,6 @@ fn do_prompt(
     history_kind: Option<crate::history::HistoryKind>,
     refresh: fn(),
     msg: &str,
-    _extra: &str,
 ) -> i32 {
     crate::prompt::do_prompt(menu, Some(given), history_kind, Some(refresh), msg)
 }
@@ -3530,8 +3529,7 @@ pub fn insert_a_file_or(execute: bool) {
                 None
             },
             edit_refresh,
-            msg,
-            prompt_default,
+            &msg.replace("%s", prompt_default),
         );
 
         let ran = state().ran_a_tool;
@@ -5361,7 +5359,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
             response = 0;
         } else {
             let prompt_str = format!("{}{}{}", msg, formatstr, backupstr);
-            response = do_prompt(MWRITEFILE, &given, None, edit_refresh, &prompt_str, "");
+            response = do_prompt(MWRITEFILE, &given, None, edit_refresh, &prompt_str);
         }
 
         if response < 0 {

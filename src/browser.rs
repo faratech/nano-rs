@@ -1080,11 +1080,7 @@ fn napms(ms: i32) {
 // unbound_key_stub — local stub for unbound key handling
 // ---------------------------------------------------------------------------
 fn unbound_key_stub(kbinput: i32) {
-    // Calls the winio unbound key display (stub until winio.rs has the real one)
-    use crate::winio::statusline;
-    // In C: unbound_key(kbinput) — just show a message
-    let msg = format!("Unknown command: {:#x}", kbinput);
-    statusline(MessageType::Ahem, &msg);
+    crate::nano::unbound_key(kbinput);
 }
 
 #[cfg(all(test, feature = "browser"))]

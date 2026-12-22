@@ -76,9 +76,11 @@ pub fn set_interface_colorpairs() {
                 } else if index == GUIDE_STRIPE {
                     s.interface_color_pair[index] = A_REVERSE;
                 } else if index == SPOTLIGHTED {
-                    // Black on yellow (built-in default).
+                    // Black on (bright) yellow (built-in default).
+                    let has_bright_colors = crossterm::style::available_color_count() > 15;
+                    let yellow = COLOR_YELLOW + if has_bright_colors { 8 } else { 0 };
                     s.interface_color_pair[index] = encode_pair(index + 1, A_NORMAL);
-                    s.interface_color_rgb[index + 1] = (COLOR_BLACK, COLOR_YELLOW);
+                    s.interface_color_rgb[index + 1] = (COLOR_BLACK, yellow);
                 } else if index == MINI_INFOBAR || index == PROMPT_BAR {
                     s.interface_color_pair[index] = s.interface_color_pair[TITLE_BAR];
                 } else if index == ERROR_MESSAGE {

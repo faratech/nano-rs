@@ -48,7 +48,7 @@ use std::io::{self, BufWriter, Stdout, Write, stdout};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 #[cfg(not(feature = "utf8"))]
 fn is_doublewidth<T: AsRef<[u8]> + ?Sized>(_s: &T) -> bool {
@@ -263,6 +263,9 @@ fn cleanup_plan(active_state: u8) -> TerminalCleanupPlan {
 /// initialization that failed after changing only part of the terminal state.
 static TERMINAL_STATE: AtomicU8 = AtomicU8::new(0);
 static RESIZE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a pending resize was already passed on as a keycode.
+static RESIZE_ANNOUNCED: AtomicBool = AtomicBool::new(false);
 static INSTALL_PANIC_HOOK: Once = Once::new();
 
 #[cfg(unix)]
@@ -311,6 +314,20 @@ fn remember_pre_raw_termios() {
         slot.store(*byte, Ordering::Relaxed);
     }
     SAVED_TERMIOS_VALID.store(1, Ordering::Release);
+}
+
+/// Make the terminal raw again after something else changed its mode, such as a
+/// shell that regained control because nano got a SIGSTOP.  Crossterm would do
+/// nothing, because it only looks at what it has set itself.
+#[cfg(unix)]
+fn reassert_raw_mode() {
+    unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut settings) == 0 {
+            libc::cfmakeraw(&mut settings);
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -365,6 +382,8 @@ fn forget_pre_raw_console_mode() {
 /* C: (new in Rust port) terminal_init: replaces initscr() + refresh() */
 pub fn terminal_init() -> io::Result<()> {
     if TERMINAL_STATE.load(Ordering::SeqCst) == TERMINAL_READY {
+        #[cfg(unix)]
+        reassert_raw_mode();
         return Ok(());
     }
 
@@ -748,6 +767,7 @@ pub fn consume_resize_request(input: Option<i32>) -> bool {
     if !resize_was_requested(input, pending) {
         return false;
     }
+    RESIZE_ANNOUNCED.store(false, Ordering::SeqCst);
 
     // `regenerate_screen()` clears the request before rebuilding.  A second
     // SIGWINCH that arrives during the rebuild therefore remains pending for
@@ -756,6 +776,13 @@ pub fn consume_resize_request(input: Option<i32>) -> bool {
     RESIZE_GENERATION.fetch_add(1, Ordering::SeqCst);
 
     true
+}
+
+/// Whether the current view must still be told about a pending resize.
+fn resize_needs_announcing() -> bool {
+    let pending = crate::nano::THE_WINDOW_RESIZED.load(Ordering::SeqCst);
+    let announced = RESIZE_ANNOUNCED.swap(pending, Ordering::SeqCst);
+    pending && !announced
 }
 
 /// Monotonic token used by an outer view to notice a resize consumed by a
@@ -1031,15 +1058,15 @@ pub fn get_code_from_plantation() -> i32 {
                 }
 
                 let first = chunk[0] as i32;
+                // The next command comes after this text, so put it back first.
+                if next_brace.is_some() {
+                    put_back(MORE_PLANTS as i32);
+                }
                 // Queue remaining bytes in reverse
                 for i in (1..chunk.len()).rev() {
                     put_back(chunk[i] as i32);
                 }
                 *pos = end;
-
-                if next_brace.is_some() {
-                    put_back(MORE_PLANTS as i32);
-                }
 
                 return if first == 0 { ERR_CODE } else { first };
             }
@@ -1106,15 +1133,7 @@ pub fn get_input(frame: Option<()>) -> i32 {
 fn wipe_idle_bar() {
     if state().spotlighted || state().flag_isset(ZERO) || screen_rows() == 1 {
         if state().flag_isset(ZERO) && state().lastmessage > MessageType::Vacuum {
-            // C: wredrawln(midwin, editwinrows - 1, 1) -- clear the squeezed
-            // bottom edit row so the repaint below does not smear.
-            let (mid_x, mid_y, rows) = with_state(|s| (s.midwin.x, s.midwin.y, s.editwinrows));
-            let mut stdout = out();
-            let _ = execute!(
-                stdout,
-                MoveTo(mid_x, mid_y + rows.saturating_sub(1) as u16),
-                Clear(ClearType::UntilNewLine)
-            );
+            redraw_bottom_edit_row();
         }
         state_mut().lastmessage = MessageType::Vacuum;
         state_mut().spotlighted = false;
@@ -1186,9 +1205,14 @@ pub fn read_keys_from() {
 
     let first_event = loop {
         crate::nano::process_pending_signal_requests();
+        // After a suspension (or a resize) the terminal needs setting up again
+        // before it can deliver any keys.  Tell the current view just once.
+        if resize_needs_announcing() {
+            break None;
+        }
         match event::poll(Duration::from_millis(100)) {
             Ok(true) => match event::read() {
-                Ok(ev) => break ev,
+                Ok(ev) => break Some(ev),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => crate::nano::die("Too many errors from stdin"),
             },
@@ -1222,6 +1246,19 @@ pub fn read_keys_from() {
         let macro_len = MACRO_BUFFER.with(|mb| mb.borrow().len());
         tl_set!(MILESTONE, macro_len);
     }
+
+    // Cancel the highlighting of a search match, if there still is one.
+    if currmenu == MMAIN {
+        with_state_mut(|s| {
+            s.refresh_needed |= s.spotlighted;
+            s.spotlighted = false;
+        });
+    }
+
+    let Some(first_event) = first_event else {
+        push_unrecorded_keycode(THE_WINDOW_RESIZED as i32);
+        return;
+    };
 
     // Translate the first event and push codes.
     translate_event(first_event);
@@ -1348,6 +1385,15 @@ fn translate_event(ev: Event) {
     }
 }
 
+/// Push each byte of a character as a separate keycode, so that the bytes
+/// accumulate in the puddle and are injected as one valid sequence.
+fn push_character(c: char) {
+    let mut buf = [0u8; 4];
+    for &byte in c.encode_utf8(&mut buf).as_bytes() {
+        push_keycode(byte as i32);
+    }
+}
+
 /// Map a crossterm KeyEvent into nano's integer key code(s).
 fn translate_key_event(ke: KeyEvent) {
     let ctrl = ke.modifiers.contains(KeyModifiers::CONTROL);
@@ -1356,16 +1402,23 @@ fn translate_key_event(ke: KeyEvent) {
 
     match ke.code {
         KeyCode::Char(c) => {
+            // Windows reports a symbol typed with AltGr as Ctrl+Alt+symbol.
+            #[cfg(windows)]
+            let (ctrl, alt) = if ctrl && alt && !c.is_ascii_alphabetic() && c != ' ' {
+                (false, false)
+            } else {
+                (ctrl, alt)
+            };
             if ctrl {
+                if alt {
+                    push_keycode(ESC);
+                }
                 // Use nano's canonical mapping for letters, digits, space,
                 // slash, brackets, underscore and question mark.
                 if c.is_ascii() {
                     push_keycode(convert_to_control(c as i32));
                 } else {
-                    let mut buf = [0u8; 4];
-                    for &byte in c.encode_utf8(&mut buf).as_bytes() {
-                        push_keycode(byte as i32);
-                    }
+                    push_character(c);
                 }
             } else if alt {
                 // Push ESC + character (standard nano escape-sequence convention)
@@ -1377,19 +1430,9 @@ fn translate_key_event(ke: KeyEvent) {
                     c
                 };
                 push_keycode(ESC);
-                push_keycode(ch as i32);
-            } else if c.is_ascii() {
-                // Plain ASCII character — use the byte value directly.
-                push_keycode(c as i32);
+                push_character(ch);
             } else {
-                // Non-ASCII Unicode character (multi-byte UTF-8).
-                // Push each UTF-8 byte as a separate keycode so they accumulate
-                // in the PUDDLE together and are injected as one valid sequence.
-                let mut buf = [0u8; 4];
-                let s = c.encode_utf8(&mut buf);
-                for &b in s.as_bytes() {
-                    push_keycode(b as i32);
-                }
+                push_character(c);
             }
         }
         KeyCode::Enter => {
@@ -2076,8 +2119,11 @@ pub fn assemble_byte_code(keycode: i32) -> i32 {
 
 /* C: int convert_to_control(int kbinput) */
 pub fn convert_to_control(kbinput: i32) -> i32 {
-    let k = kbinput as u8;
-    match k {
+    // Codes above the byte range are function and navigation keys.
+    let Ok(byte) = u8::try_from(kbinput) else {
+        return kbinput;
+    };
+    match byte {
         b'@'..=b'_' => kbinput - '@' as i32,
         b'`'..=b'~' => kbinput - '`' as i32,
         b'3'..=b'7' => kbinput - 24,
@@ -2290,10 +2336,9 @@ pub fn parse_kbinput() -> i32 {
         s.shift_held = false;
     });
 
-    let keycode = get_input(Some(()));
+    let mut keycode = get_input(Some(()));
 
     let escapes = tl_get!(ESCAPES);
-    let _digit_count = tl_get!(DIGIT_COUNT);
     let waiting = tl_get!(WAITING_CODES);
 
     if keycode == ESC {
@@ -2337,25 +2382,9 @@ pub fn parse_kbinput() -> i32 {
             if keycode == KEY_BACKSPACE || keycode == '\x08' as i32 || keycode == DEL {
                 return CONTROL_SHIFT_DELETE as i32;
             }
-            #[cfg(feature = "utf8")]
-            {
-                let using_utf8 = state().using_utf8;
-                if keycode >= 0xC0 && keycode <= 0xFF && using_utf8 {
-                    // Skip continuation bytes
-                    while tl_get!(WAITING_CODES) > 0 {
-                        let next = KEY_BUFFER
-                            .with(|kb| NEXTCODES_IDX.with(|ni| kb.borrow()[*ni.borrow()]));
-                        if next >= 0x80 && next <= 0xBF {
-                            get_input(None);
-                        } else {
-                            break;
-                        }
-                    }
-                    return FOREIGN_SEQUENCE as i32;
-                }
-            }
             if keycode < 0x20 && !last_alone {
                 state_mut().meta_key = true;
+                return keycode;
             }
         } else {
             // ASCII printable range
@@ -2376,7 +2405,7 @@ pub fn parse_kbinput() -> i32 {
                 state_mut().meta_key = true;
                 return kc;
             } else {
-                return parse_escape_sequence(keycode);
+                keycode = parse_escape_sequence(keycode);
             }
         }
     } else {
@@ -2424,9 +2453,8 @@ pub fn parse_kbinput() -> i32 {
                 _ => ERR_CODE,
             };
         } else if waiting > 0 && next != ESC && (keycode == '[' as i32 || keycode == 'O' as i32) {
-            let result = parse_escape_sequence(keycode);
+            keycode = parse_escape_sequence(keycode);
             state_mut().meta_key = true;
-            return result;
         } else if keycode >= '0' as i32
             && (keycode <= '2' as i32 || (keycode <= '9' as i32 && tl_get!(DIGIT_COUNT) > 0))
         {
@@ -2449,7 +2477,7 @@ pub fn parse_kbinput() -> i32 {
                 }
             }
             if byte == '\t' as i32 || byte == DEL {
-                return byte;
+                keycode = byte;
             } else {
                 return byte;
             }
@@ -2458,15 +2486,12 @@ pub fn parse_kbinput() -> i32 {
             let last_alone = tl_get!(LAST_ESCAPE_WAS_ALONE);
             if first_alone && !last_alone {
                 let shifted = state().shifted_metas;
-                let kc = if keycode >= 'A' as i32 && keycode <= 'Z' as i32 && !shifted {
-                    keycode | 0x20
-                } else {
-                    keycode
-                };
+                if keycode >= 'A' as i32 && keycode <= 'Z' as i32 && !shifted {
+                    keycode |= 0x20;
+                }
                 state_mut().meta_key = true;
-                return kc;
             } else {
-                return convert_to_control(keycode);
+                keycode = convert_to_control(keycode);
             }
         }
     }
@@ -2700,7 +2725,7 @@ fn apply_custom_keycode(keycode: i32) -> i32 {
                 KEY_DC
             };
         }
-        k if k == KEY_BACKSPACE => {
+        k if k == KEY_BACKSPACE || k == DEL => {
             return if state().flag_isset(REBIND_DELETE) {
                 KEY_DC
             } else {
@@ -3128,6 +3153,46 @@ pub fn blank_bottombars() {
     }
 }
 
+/// Draw the bottom row of the edit window again, over any status message that
+/// was shown there because the two windows overlap.
+/* C: wredrawln(midwin, editwinrows - 1, 1); */
+pub fn redraw_bottom_edit_row() {
+    let (edittop, firstcolumn, current, current_x, rows) = with_state(|s| {
+        let f = s.openfile.as_ref();
+        (
+            f.and_then(|f| f.edittop.clone()),
+            f.map(|f| f.firstcolumn).unwrap_or(0),
+            f.and_then(|f| f.current.clone()),
+            f.map(|f| f.current_x).unwrap_or(0),
+            s.editwinrows,
+        )
+    });
+    let Some(mut line) = edittop else { return };
+    if rows < 1 {
+        return;
+    }
+
+    let mut leftedge = firstcolumn;
+    if go_forward_chunks(rows - 1, &mut line, &mut leftedge) == 0 {
+        let is_current = current.is_some_and(|c| LinePtr::ptr_eq(&c, &line));
+        update_line(&line, if is_current { current_x } else { 0 });
+        return;
+    }
+
+    // The buffer ends above the bottom row.
+    let (x, y) = with_state(|s| (s.midwin.x, s.midwin.y));
+    let mut stdout = out();
+    let _ = queue!(
+        stdout,
+        MoveTo(x, y + rows as u16 - 1),
+        Clear(ClearType::UntilNewLine)
+    );
+    #[cfg(not(feature = "tiny"))]
+    if state().sidebar != 0 {
+        draw_scrollbar();
+    }
+}
+
 /* C: void blank_it_when_expired(void) */
 pub fn blank_it_when_expired() {
     let countdown = tl_get!(COUNTDOWN);
@@ -3143,9 +3208,9 @@ pub fn blank_it_when_expired() {
 
     let (currmenu, zero) = with_state(|s| (s.currmenu, s.flag_isset(ZERO)));
     let lines = screen_rows();
+    // When windows overlap, make sure to show the edit window now.
     if currmenu == MMAIN && (zero || lines == 1) {
-        // Redraw last row of edit window
-        let _ = out().flush();
+        redraw_bottom_edit_row();
     }
 }
 
@@ -3406,6 +3471,16 @@ pub fn actual_x_of_str(text: &str, column: usize) -> usize {
         text.char_indices()
             .nth(column)
             .map_or(text.len(), |(start, _)| start)
+    }
+}
+
+/// C: wideness() -- for text that is a String (see actual_x_of_str()).
+#[cfg(not(feature = "tiny"))]
+fn wideness_of_str(text: &str, x: usize) -> usize {
+    if crate::chars::using_utf8() {
+        wideness(text, x)
+    } else {
+        text[..x].chars().count()
     }
 }
 
@@ -3833,14 +3908,7 @@ fn compute_titlebar_strings(
     if !inhelp && path.is_some() {
         prefix = "DIR:".to_string();
         caption = path.unwrap_or("").to_string();
-        #[cfg(feature = "multibuffer")]
-        {
-            upperleft = format!("[{}/{}]", buffer_number(), buffer_count());
-        }
-        #[cfg(not(feature = "multibuffer"))]
-        {
-            upperleft = TITLEBAR_PRODUCT.to_string();
-        }
+        upperleft = String::new();
         state = String::new();
         return (upperleft, prefix, state, caption);
     }
@@ -3900,11 +3968,9 @@ fn compute_titlebar_strings(
         return (upperleft, prefix, state, caption);
     } else {
         // In help viewer
-        upperleft = TITLEBAR_PRODUCT.to_string();
+        upperleft = String::new();
         prefix = String::new();
-        caption = path
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "Help".to_string());
+        caption = path.unwrap_or_default().to_string();
         state = String::new();
     }
 
@@ -4231,6 +4297,12 @@ pub fn statusline(importance: MessageType, msg: &str) {
             reset_color();
             let _ = stdout.flush();
             STATUSLINE_START_COL.with(|sc| *sc.borrow_mut() = 0);
+            #[cfg(not(feature = "tiny"))]
+            SHOWN_MESSAGE.with(|shown| {
+                shown
+                    .borrow_mut()
+                    .push((alert_pair, col, "...".to_string()))
+            });
         }
         return;
     }
@@ -4287,20 +4359,43 @@ pub fn statusline(importance: MessageType, msg: &str) {
         start_col
     };
     let _ = queue!(stdout, MoveTo(footwin_x + col as u16, footwin_y));
-    if bracketed {
-        let _ = queue!(stdout, Print("[ "));
-    }
+    let message = if bracketed {
+        format!("[ {message} ]")
+    } else {
+        message
+    };
     let _ = queue!(stdout, Print(&message));
-    if bracketed {
-        let _ = queue!(stdout, Print(" ]"));
-    }
 
     reset_color();
     let _ = stdout.flush();
+    #[cfg(not(feature = "tiny"))]
+    SHOWN_MESSAGE.with(|shown| *shown.borrow_mut() = vec![(colorpair, col as u16, message)]);
 
     // Set countdown for auto-blank
     let quick_blank = state().flag_isset(QUICK_BLANK);
     tl_set!(COUNTDOWN, if quick_blank { 1 } else { 20 });
+}
+
+// The pieces of the last status message: color pair, column, and text.
+#[cfg(not(feature = "tiny"))]
+thread_local! {
+    static SHOWN_MESSAGE: RefCell<Vec<(i32, u16, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Paint the last status message again, over the edit window that overlaps it.
+/* C: wredrawln(footwin, 0, 1); */
+#[cfg(not(feature = "tiny"))]
+pub fn redraw_status_message() {
+    let (x, y) = with_state(|s| (s.footwin.x, s.footwin.y));
+    blank_statusbar();
+    let mut stdout = out();
+    SHOWN_MESSAGE.with(|shown| {
+        for (pair, column, text) in shown.borrow().iter() {
+            queue_interface_color(&mut stdout, *pair);
+            let _ = queue!(stdout, MoveTo(x + column, y), Print(text));
+            queue_reset_color(&mut stdout);
+        }
+    });
 }
 
 /* C: void statusbar(const char *msg) */
@@ -5066,25 +5161,8 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
     {
         let sidebar_val = state().sidebar;
         if sidebar_val != 0 {
-            let bardata = state()
-                .bardata
-                .get(row as usize)
-                .copied()
-                .unwrap_or(b' ' as i32);
-            let bar_char = (bardata & 0xFF) as u8 as char;
-            let bar_reverse = (bardata & A_REVERSE) != 0;
-            if bar_reverse {
-                let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
-            }
-            let _ = queue!(
-                stdout,
-                MoveTo(midwin_x + cols as u16 - 1, abs_y),
-                Print(bar_char)
-            );
-            if bar_reverse {
-                let _ = queue!(stdout, SetAttribute(Attribute::NormalIntensity));
-                reset_color();
-            }
+            let cell = state().bardata.get(row as usize).copied().unwrap_or(0);
+            queue_bar_cell(&mut stdout, midwin_x + cols as u16 - 1, abs_y, cell);
         }
     }
 
@@ -5104,12 +5182,15 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
             && (sequel == 0 || stripe_col as usize <= sequel)
             && stripe_col as usize <= from_col_usize + editwincols
         {
-            let target_column = (stripe_col as usize - from_col_usize).saturating_sub(1);
+            let mut target_column = (stripe_col as usize - from_col_usize).saturating_sub(1);
             let target_x = actual_x_of_str(converted, target_column);
-            let striped_char = if target_x < converted.len() {
-                converted[target_x..].chars().take(1).collect()
-            } else {
-                " ".to_string()
+            let striped_char = match converted[target_x..].chars().next() {
+                Some(character) => {
+                    // The stripe may fall on the second half of a wide character.
+                    target_column = wideness_of_str(converted, target_x);
+                    character
+                }
+                None => ' ',
             };
 
             let guide_pair = state().interface_color_pair[GUIDE_STRIPE];
@@ -5117,7 +5198,7 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
             let _ = queue!(
                 stdout,
                 MoveTo(midwin_x + margin as u16 + target_column as u16, abs_y),
-                Print(&striped_char)
+                Print(striped_char)
             );
             reset_color();
         }
@@ -5165,6 +5246,14 @@ fn apply_syntax_highlighting(
     }
     let Some(syntax) = syntax else { return };
 
+    // If there are multiline regexes, make sure this line has a cache.
+    if syntax.multiscore > 0 {
+        let mut node = line.borrow_mut();
+        if node.multidata.is_empty() {
+            node.multidata = vec![NOTHING; syntax.multiscore as usize];
+        }
+    }
+
     let from_x = tl_get!(FROM_X);
     let till_x = tl_get!(TILL_X);
     const PAINT_LIMIT: usize = 2000;
@@ -5194,7 +5283,9 @@ fn apply_syntax_highlighting(
             if let Some(regex) = &v.start {
                 let node = line.borrow();
                 let line_data: &[u8] = node.data.as_bytes();
-                let mut search_from = from_x;
+                // Begin at the start of the line also when its beginning is
+                // offscreen, else a closing quote would look like an opening one.
+                let mut search_from = 0;
 
                 while search_from < PAINT_LIMIT && search_from < till_x {
                     // find_at gives REG_NOTBOL semantics: ^ only matches
@@ -5637,12 +5728,10 @@ pub fn update_softwrapped_line(line: &LinePtr) -> i32 {
 
 /* C: bool line_needs_update(const size_t old_column, const size_t new_column) */
 pub fn line_needs_update(old_column: usize, new_column: usize) -> bool {
-    #[cfg(not(feature = "tiny"))]
-    if with_state(|s| s.openfile.as_ref().and_then(|f| f.mark.as_ref()).is_some()) {
-        return true;
-    }
-
     if get_page_start(old_column) == get_page_start(new_column) {
+        #[cfg(not(feature = "tiny"))]
+        return with_state(|s| s.openfile.as_ref().is_some_and(|f| f.mark.is_some()));
+        #[cfg(feature = "tiny")]
         return false;
     }
 
@@ -5660,6 +5749,15 @@ pub fn line_needs_update(old_column: usize, new_column: usize) -> bool {
 // ---------------------------------------------------------------------------
 // draw_scrollbar (not NANO_TINY)
 // ---------------------------------------------------------------------------
+
+/// Paint one cell of the scrollbar: a space in the given color and attributes.
+#[cfg(not(feature = "tiny"))]
+fn queue_bar_cell<T: Write>(output: &mut T, column: u16, row: u16, cell: i32) {
+    let _ = queue!(output, MoveTo(column, row));
+    queue_interface_color(output, cell);
+    let _ = queue!(output, Print(' '));
+    queue_reset_color(output);
+}
 
 /* C: void draw_scrollbar(void) — #ifndef NANO_TINY */
 #[cfg(not(feature = "tiny"))]
@@ -5739,23 +5837,14 @@ pub fn draw_scrollbar() {
     for row in 0..editwinrows {
         let row_l = row as isize;
         let in_bar = row_l >= lowest && row_l <= highest;
-        let cell = b' ' as i32 | bar_pair | (if !in_bar { 0 } else { A_REVERSE });
+        let cell = bar_pair | (if !in_bar { 0 } else { A_REVERSE });
         bardata.push(cell);
-
-        let bar_char = if in_bar {
-            let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
-            '█'
-        } else {
-            ' '
-        };
-        let _ = queue!(
-            stdout,
-            MoveTo(midwin_x + cols - 1, midwin_y + row as u16),
-            Print(bar_char),
+        queue_bar_cell(
+            &mut stdout,
+            midwin_x + cols - 1,
+            midwin_y + row as u16,
+            cell,
         );
-        if in_bar {
-            reset_color();
-        }
     }
 
     state_mut().bardata = bardata;
@@ -5764,6 +5853,33 @@ pub fn draw_scrollbar() {
 // ---------------------------------------------------------------------------
 // edit_scroll
 // ---------------------------------------------------------------------------
+
+/// Scroll only the rows of the edit window, one row up or down.  Return false
+/// when the terminal can't do that.
+/* C: scrollok(midwin, TRUE);  wscrl(midwin, ±1);  scrollok(midwin, FALSE); */
+fn scroll_edit_rows(direction: bool) -> bool {
+    #[cfg(windows)]
+    if !crossterm::ansi_support::supports_ansi() {
+        return false;
+    }
+    let (top, rows) = with_state(|s| (s.midwin.y, s.editwinrows));
+    if rows < 1 {
+        return false;
+    }
+    let bottom = top + rows as u16 - 1;
+    let mut stdout = out();
+    // Confine the scrolling to the edit window, else all bars move along.
+    let _ = write!(stdout, "\x1B[{};{}r", top + 1, bottom + 1);
+    // A line feed on the bottom row and a reverse index on the top row are
+    // understood also by terminals (like the Linux console) that lack SU and SD.
+    let _ = if direction == BACKWARD {
+        write!(stdout, "\x1B[{};1H\x1BM", top + 1)
+    } else {
+        write!(stdout, "\x1B[{};1H\n", bottom + 1)
+    };
+    let _ = write!(stdout, "\x1B[r");
+    true
+}
 
 /* C: void edit_scroll(bool direction) */
 pub fn edit_scroll(direction: bool) {
@@ -5794,15 +5910,8 @@ pub fn edit_scroll(direction: bool) {
     });
 
     // Actually scroll the text of the edit window one row up or down.
-    let (midwin_y, editwinrows) = with_state(|s| (s.midwin.y, s.editwinrows));
-    {
-        let mut stdout = out();
-        if direction == BACKWARD {
-            let _ = queue!(stdout, MoveTo(0, midwin_y), ScrollDown(1));
-        } else {
-            let _ = queue!(stdout, MoveTo(0, midwin_y), ScrollUp(1));
-        }
-    }
+    let editwinrows = state().editwinrows;
+    let scrolled = scroll_edit_rows(direction);
 
     // If we're not on the first "page" (when not softwrapping), or the mark
     // is on, the row next to the scrolled region needs to be redrawn too.
@@ -5817,7 +5926,9 @@ pub fn edit_scroll(direction: bool) {
     let mut draw_line = line;
     let mut draw_leftedge = leftedge;
 
-    if direction == FORWARD {
+    if !scrolled {
+        nrows = editwinrows;
+    } else if direction == FORWARD {
         go_forward_chunks(editwinrows - nrows, &mut draw_line, &mut draw_leftedge);
     }
 
@@ -6300,7 +6411,7 @@ pub fn spotlight(from_col: usize, to_col: usize) {
 
     let right_edge = get_page_start(from_col) + editwincols;
     let overshoots = to_col > right_edge;
-    let to_col_eff = if overshoots { right_edge } else { to_col };
+    let mut to_col_eff = if overshoots { right_edge } else { to_col };
 
     let current_data = with_state(|s| {
         s.openfile
@@ -6310,7 +6421,9 @@ pub fn spotlight(from_col: usize, to_col: usize) {
             .unwrap_or_default()
     });
 
+    // If the target text is of zero length, highlight a space instead.
     let word = if to_col_eff == from_col {
+        to_col_eff += 1;
         " ".to_string()
     } else {
         display_string(
@@ -6535,9 +6648,7 @@ pub fn do_credits() {
 
         std::thread::sleep(std::time::Duration::from_millis(600));
 
-        // Scroll up
-        let (midwin_y, _midwin_x) = with_state(|s| (s.midwin.y, s.midwin.x));
-        let _ = queue!(out(), MoveTo(0, midwin_y), ScrollUp(1));
+        scroll_edit_rows(FORWARD);
         let _ = out().flush();
 
         if event::poll(std::time::Duration::ZERO).unwrap_or(false) {
@@ -6545,7 +6656,7 @@ pub fn do_credits() {
         }
 
         std::thread::sleep(std::time::Duration::from_millis(600));
-        let _ = queue!(out(), MoveTo(0, midwin_y), ScrollUp(1));
+        scroll_edit_rows(FORWARD);
         let _ = out().flush();
     }
 
@@ -7093,6 +7204,58 @@ mod tests {
         assert!(state().shift_held);
         assert_eq!(parse_kbinput(), KEY_END);
         assert!(state().shift_held);
+    }
+
+    fn type_key(code: KeyCode, modifiers: KeyModifiers) {
+        translate_key_event(KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn control_with_alt_is_not_taken_for_plain_control() {
+        reset_input_buffer();
+        type_key(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(parse_kbinput(), ERR_CODE);
+        assert_eq!(parse_kbinput(), 0x0B);
+        assert!(state().meta_key);
+    }
+
+    #[test]
+    fn alt_with_an_accented_letter_delivers_its_bytes() {
+        reset_input_buffer();
+        type_key(KeyCode::Char('é'), KeyModifiers::ALT);
+        assert_eq!(parse_kbinput(), ERR_CODE);
+        assert_eq!(parse_kbinput(), 0xC3);
+        assert_eq!(parse_kbinput(), 0xA9);
+    }
+
+    #[test]
+    fn control_conversion_leaves_navigation_keys_alone() {
+        for key in [KEY_UP, KEY_DOWN, KEY_NPAGE, KEY_END, KEY_DC] {
+            assert_eq!(convert_to_control(key), key);
+        }
+        assert_eq!(convert_to_control('k' as i32), 0x0B);
+    }
+
+    #[test]
+    fn a_synthesized_del_code_acts_as_backspace() {
+        reset_input_buffer();
+        push_keycode(DEL);
+        assert_eq!(parse_kbinput(), KEY_BACKSPACE);
+    }
+
+    #[cfg(feature = "nanorc")]
+    #[test]
+    fn planted_text_comes_before_the_command_that_follows_it() {
+        reset_input_buffer();
+        implant("ab{enter}c");
+        assert_eq!(get_input(None), 'a' as i32);
+        assert_eq!(get_input(None), 'b' as i32);
+        assert_eq!(get_input(None), PLANTED_A_COMMAND as i32);
+        assert_eq!(get_input(None), 'c' as i32);
+        assert_eq!(get_input(None), ERR_CODE);
     }
 
     #[test]

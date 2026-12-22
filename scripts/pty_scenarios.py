@@ -55,6 +55,8 @@ class Scenario:
     filename: str = "file.txt"
     alive_at_end: bool = True
     settle: float = 0.08
+    # Used when the arguments do not say to ignore the startup files.
+    rcfile: str = 'syntax c "\\.c$"\ncolor green start="/\\*" end="\\*/"\n'
 
 
 @dataclass
@@ -209,8 +211,35 @@ def scenarios() -> list[Scenario]:
         Scenario(
             "redo-of-wrapped-typing",
             b"",
-            [*[bytes([c]) for c in wrapped], UNDO, UNDO, REDO, LEFT, SAVE],
+            [*[bytes([c]) for c in wrapped], UNDO, UNDO, REDO, LEFT, b"X", SAVE],
+            b"aaaa bbbb cccc dddd \nXe\n",
             args=["-I", "-b", "-r", "20"],
+        ),
+        Scenario(
+            "justify-to-the-screen-width",
+            b"word " * 40 + b"\n",
+            [b"\x0a", SAVE],
+            (b"word " * 18 + b"\n") * 2 + b"word word word word\n",
+        ),
+        Scenario(
+            "string-binding-keeps-its-order",
+            b"\n",
+            [b"\x1b=", SAVE],
+            b"abef\ncd\n",
+            args=[],
+            rcfile='bind M-= "ab{enter}cd{up}ef" main\n',
+        ),
+        Scenario(
+            "alt-with-control-is-not-control",
+            b"one\ntwo\n",
+            [b"\x1b\x0b", b"X", SAVE],
+            b"Xone\ntwo\n",
+        ),
+        Scenario(
+            "escape-escape-end-is-end",
+            b"one\ntwo\n",
+            [ESC, ESC, END, b"X", SAVE],
+            b"oneX\ntwo\n",
         ),
         Scenario(
             "justify-with-overlong-indent",
@@ -228,7 +257,7 @@ def scenarios() -> list[Scenario]:
         Scenario(
             "break-line-near-multiline-syntax",
             b"/* one\n two\n three */\nint x;\n",
-            [DOWN, ENTER, b"typed ahead", SAVE],
+            [DOWN, ENTER + b"typed ahead", SAVE],
             b"/* one\n\ntyped ahead two\n three */\nint x;\n",
             args=[],
             filename="file.c",
@@ -248,9 +277,9 @@ def run_scenario(executable: str, case: Scenario) -> str | None:
         target.write_bytes(case.text)
         args = list(case.args)
         if "-I" not in args:
-            (home / ".nanorc").write_text(
-                'syntax c "\\.c$"\ncolor green start="/\\*" end="\\*/"\n', encoding="ascii"
-            )
+            # For root, nano ignores $HOME, so name the file explicitly.
+            (home / "nanorc").write_text(case.rcfile, encoding="ascii")
+            args.insert(0, f"--rcfile={home / 'nanorc'}")
         session = PtySession(executable, [*args, target.name], root, hermetic_env(home) | case.env)
         run = Run(session, root, target)
         try:

@@ -89,17 +89,18 @@ pub fn is_blank_char<T: AsRef<[u8]> + ?Sized>(c: &T) -> bool {
     }
     // Multi-byte path: decode the first char and test Unicode blank category.
     match mbtowide(c).ok().map(|pair| pair.0) {
-        // iswblank matches horizontal whitespace (space / tab and Unicode equivalents)
+        // iswblank matches horizontal whitespace, except the no-break spaces:
+        // a line must not be wrapped at those.
         Some(ch) => {
             matches!(
                 ch,
                 '\u{0009}' // CHARACTER TABULATION
                 | '\u{0020}' // SPACE
-                | '\u{00A0}' // NO-BREAK SPACE
                 | '\u{1680}' // OGHAM SPACE MARK
                 | '\u{2000}'
-                    ..='\u{200A}' // various typographic spaces
-                | '\u{202F}' // NARROW NO-BREAK SPACE
+                    ..='\u{2006}' // various typographic spaces
+                | '\u{2008}'
+                    ..='\u{200A}' // more of them, without FIGURE SPACE
                 | '\u{205F}' // MEDIUM MATHEMATICAL SPACE
                 | '\u{3000}' // IDEOGRAPHIC SPACE
             )
@@ -1023,6 +1024,19 @@ mod byte_semantics_tests {
         let result = test();
         drop(restore);
         result
+    }
+
+    #[test]
+    fn no_break_spaces_are_not_blanks() {
+        let was_using_utf8 = using_utf8();
+        remember_utf8(true);
+        for space in ["\u{A0}", "\u{2007}", "\u{202F}"] {
+            assert!(!is_blank_char(space), "{space:?}");
+        }
+        for space in [" ", "\t", "\u{2003}", "\u{2008}", "\u{3000}"] {
+            assert!(is_blank_char(space), "{space:?}");
+        }
+        remember_utf8(was_using_utf8);
     }
 
     #[test]
