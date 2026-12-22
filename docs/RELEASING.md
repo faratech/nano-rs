@@ -68,7 +68,8 @@ nano-rs ships with a cross-platform self-update capability:
   If an interrupted update ever leaves the target missing, the next launch
   restores the `.old` automatically before doing anything else.
 - **Where updates land**: both the running executable (when its directory is
-  user-writable) and the managed install path, unless they are the same file.
+  user-writable) and the managed install path (when `--install` or `--update`
+  put a copy there), unless they are the same file.
   A background download only happens when at least one of those applies, and
   the statusbar notice says which model was used ("restart nano to apply"
   versus "the installed copy was refreshed").
@@ -77,13 +78,15 @@ nano-rs ships with a cross-platform self-update capability:
     a newer release and, if one is found, downloads it and shows a status-bar
     notice (`Update vX downloaded — restart nano to apply.`). The newer binary
     is swapped in via an atomic rename on the next launch (and, since 0.0.16,
-    also refreshed in `~/.local/bin` when the running copy lives elsewhere).
+    also refreshed in `~/.local/bin` when the running copy lives elsewhere and
+    an installed copy exists there).
   - **Disabling**: set `NANO_UPDATE_CHECK=0` (also accepts `false`, `no`,
     `off`, or an empty value) — this was previously opt-in on Linux and is now
     the supported kill switch there. `NANO_NO_UPDATE_CHECK=1` also disables
     and takes precedence over `NANO_UPDATE_CHECK`.
   - The check is throttled to **once per 24 h** of *completed* checks — a
-    failed/offline attempt never blocks the next launch from retrying — runs
+    failed/offline attempt or a download that broke off never blocks the next
+    launch from retrying — runs
     only when at least one applicable location is user-writable (so a system
     `/usr/bin/nano` alone never triggers a download), never blocks on the
     network, and is silent on failure. It is skipped entirely when nano-rs

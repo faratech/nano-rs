@@ -52,6 +52,8 @@ class Scenario:
     check: Callable[["Run"], str | None] | None = None
     # Shell scripts that nano finds first in its PATH.
     tools: dict[str, str] = field(default_factory=dict)
+    # Prepares the work directory before the editor starts.
+    setup: Callable[[Path], object] | None = None
     # Whether GNU nano must behave the same way.
     common: bool = True
     filename: str = "file.txt"
@@ -100,6 +102,31 @@ def expect_saved_copy(content: bytes) -> Callable[[Run], str | None]:
         return None
 
     return check
+
+
+def tilde_name(target: Path) -> bytes:
+    """Name the file by way of the home directory; for root, nano ignores $HOME."""
+    home = Path("~root").expanduser() if os.geteuid() == 0 else target.parent.parent / "home"
+    return b"~/" + os.fsencode(os.path.relpath(target, home))
+
+
+def change_outside(target: Path) -> None:
+    """Let the file look like it was saved by another program, later on."""
+    target.write_bytes(b"changed by somebody else\n")
+    later = time.time() + 100
+    os.utime(target, (later, later))
+
+
+def check_positions(run: Run) -> str | None:
+    """Check the positions register for a file whose name is not UTF-8."""
+    statedir = run.root.parent / "home" / "state" / "nano"
+    if not statedir.is_dir():
+        return "no state directory"
+    if statedir.stat().st_mode & 0o777 != 0o700:
+        return f"the state directory has mode {statedir.stat().st_mode & 0o777:o}"
+    wanted = os.fsencode(run.target.resolve()) + b" 2 1\n"
+    content = (statedir / "filepos_history").read_bytes()
+    return None if content == wanted else f"the register holds {content!r}"
 
 
 def scenarios() -> list[Scenario]:
@@ -286,6 +313,101 @@ def scenarios() -> list[Scenario]:
             b"abd\n",
         ),
         Scenario(
+            "prepend-through-a-symlink",
+            b"new\n",
+            [WRITE_OUT, meta("p"), b"link" + ENTER, b"y"],
+            b"new\n",
+            setup=lambda root: (
+                (root / "real").write_bytes(b"old\n"),
+                (root / "link").symlink_to("real"),
+                (root / "hard").hardlink_to(root / "real"),
+            ),
+            others={"real": b"new\nold\n", "hard": b"new\nold\n"},
+            check=lambda run: None if (run.root / "link").is_symlink() else "the link is gone",
+        ),
+        Scenario(
+            "interrupt-reading-from-a-fifo",
+            b"abc\n",
+            [b"\x12pipe" + ENTER, CANCEL, b"X", SAVE],
+            b"Xabc\n",
+            setup=lambda root: os.mkfifo(root / "pipe"),
+        ),
+        Scenario(
+            "interrupt-writing-to-a-fifo",
+            b"abc\n",
+            [WRITE_OUT, b"\x0bpipe" + ENTER, b"y", b"y", CANCEL, b"X", SAVE],
+            b"Xabc\n",
+            setup=lambda root: os.mkfifo(root / "pipe"),
+        ),
+        Scenario(
+            "remember-the-position-in-a-latin1-name",
+            b"one\ntwo\n",
+            [DOWN, EXIT],
+            args=["-I", "--positionlog"],
+            env={"XDG_DATA_HOME": "{root}/../home/state"},
+            filename=os.fsdecode(b"caf\xe9"),
+            check=check_positions,
+            alive_at_end=False,
+            setup=lambda root: (root.parent / "home" / "state").mkdir(),
+        ),
+        Scenario(
+            "notice-a-change-behind-a-tilde-name",
+            b"abc\n",
+            [
+                b"X\x0f",
+                b"\x01\x0b",
+                lambda run: run.session.write_all(tilde_name(run.target)),
+                lambda run: change_outside(run.target),
+                ENTER,
+                b"n",
+            ],
+            b"changed by somebody else\n",
+        ),
+        Scenario(
+            "open-a-latin1-name-from-the-browser",
+            b"abc\n",
+            [b"\x12", b"\x14", b"\x17caf", ENTER, ENTER, b"X", SAVE, EXIT],
+            b"abc\n",
+            args=["-I", "--multibuffer"],
+            others={os.fsdecode(b"caf\xe9"): b"Xdrink\n"},
+            setup=lambda root: Path(os.fsdecode(bytes(root) + b"/caf\xe9")).write_bytes(
+                b"drink\n"
+            ),
+        ),
+        Scenario(
+            "override-a-lock-file",
+            b"abc\n",
+            [b"y", b"X", SAVE],
+            b"Xabc\n",
+            args=["-I", "--locking"],
+            setup=lambda root: (root / ".file.txt.swp").write_bytes(
+                b"b0nano 9.4".ljust(28, b"\0") + b"someone".ljust(996, b"\0")
+            ),
+            check=lambda run: (
+                "the lock file is still there" if (run.root / ".file.txt.swp").exists() else None
+            ),
+        ),
+        Scenario(
+            "backup-in-a-deep-directory",
+            b"abc\n",
+            [b"X", SAVE],
+            b"Xabc\n",
+            args=["-I", "-B", "-C", "{root}/backups"],
+            filename="/".join(["subdirectory-with-a-long-name"] * 9) + "/file.txt",
+            setup=lambda root: (root / "backups").mkdir(),
+            check=lambda run: None if any((run.root / "backups").iterdir()) else "no backup",
+            common=False,
+        ),
+        Scenario(
+            "spell-check-under-an-operating-directory",
+            b"teh\n",
+            [SPELL, b"x" + ENTER, b"y", SAVE],
+            b"tehx\n",
+            args=["-I", "-o", "{root}"],
+            tools={"hunspell": "cat"},
+            settle=0.6,
+        ),
+        Scenario(
             # The list of words does not fit in a pipe.
             "spell-check-many-words",
             b"aaa bbb aaa\n",
@@ -331,13 +453,18 @@ def run_scenario(executable: str, case: Scenario) -> str | None:
         root.mkdir()
         home.mkdir()
         target = root / case.filename
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(case.text)
-        args = list(case.args)
+        if case.setup is not None:
+            case.setup(root)
+        args = [arg.replace("{root}", str(root)) for arg in case.args]
         if "-I" not in args:
             # For root, nano ignores $HOME, so name the file explicitly.
             (home / "nanorc").write_text(case.rcfile, encoding="ascii")
             args.insert(0, f"--rcfile={home / 'nanorc'}")
-        env = hermetic_env(home) | case.env
+        env = hermetic_env(home) | {
+            name: value.replace("{root}", str(root)) for name, value in case.env.items()
+        }
         if case.tools:
             tooldir = Path(temp) / "tools"
             tooldir.mkdir()
@@ -345,7 +472,11 @@ def run_scenario(executable: str, case: Scenario) -> str | None:
                 (tooldir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="ascii")
                 (tooldir / name).chmod(0o755)
             env["PATH"] = f"{tooldir}:{env.get('PATH') or os.defpath}"
-        session = PtySession(executable, [*args, target.name], root, env)
+        # A session leader that opens a terminal makes it the controlling one,
+        # which is needed for ^C to produce a signal.
+        wrapper = 'exec 0<>"$(tty)"; exec "$0" "$@"'
+        command = ["-c", wrapper, executable, *args, case.filename]
+        session = PtySession("/bin/sh", command, root, env)
         run = Run(session, root, target)
         try:
             if not session.wait_for(PASTE_ENABLED, 10.0):

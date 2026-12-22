@@ -1375,6 +1375,8 @@ pub struct OpenFileStruct {
     /// Authoritative operating-system path.  Filesystem operations must use
     /// this value; `filename` is only for prompts and diagnostics.
     pub filename_path: std::path::PathBuf,
+    /// The canonical, absolute path of the file, if there is one.
+    pub fullname: Option<std::path::PathBuf>,
     /// The first line of the buffer.
     pub filetop: Option<LinePtr>,
     /// The last line of the buffer.
@@ -1452,6 +1454,7 @@ impl Default for OpenFileStruct {
         OpenFileStruct {
             filename: String::new(),
             filename_path: std::path::PathBuf::new(),
+            fullname: None,
             filetop: None,
             filebot: None,
             edittop: None,

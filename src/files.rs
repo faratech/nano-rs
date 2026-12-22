@@ -147,23 +147,58 @@ fn open_path_with(path: &Path, options: PathOpenOptions) -> io::Result<File> {
         ));
     }
 
-    let mut ambient_options = OpenOptions::new();
-    ambient_options
+    #[cfg(unix)]
+    return open_interruptibly(path, &options);
+    #[cfg(not(unix))]
+    OpenOptions::new()
         .read(options.read)
         .write(options.write)
         .append(options.append)
         .truncate(options.truncate)
         .create(options.create)
-        .create_new(options.create_new);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        ambient_options.mode(options.mode);
-        if options.nofollow {
-            ambient_options.custom_flags(libc::O_NOFOLLOW);
+        .create_new(options.create_new)
+        .open(path)
+}
+
+/// Open a file without std, which restarts an open() that a signal interrupts:
+/// then ^C would not get nano out of waiting for the other end of a FIFO.
+#[cfg(unix)]
+fn open_interruptibly(path: &Path, options: &PathOpenOptions) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let writing = options.write || options.append;
+    let mut flags = libc::O_CLOEXEC;
+    flags |= match (options.read, writing) {
+        (true, true) => libc::O_RDWR,
+        (false, true) => libc::O_WRONLY,
+        _ => libc::O_RDONLY,
+    };
+    for (wanted, flag) in [
+        (options.append, libc::O_APPEND),
+        (options.truncate, libc::O_TRUNC),
+        (options.create, libc::O_CREAT),
+        (options.create_new, libc::O_CREAT | libc::O_EXCL),
+        (options.nofollow, libc::O_NOFOLLOW),
+    ] {
+        if wanted {
+            flags |= flag;
         }
     }
-    ambient_options.open(path)
+
+    loop {
+        let descriptor = unsafe { libc::open(name.as_ptr(), flags, options.mode as libc::c_uint) };
+        if descriptor >= 0 {
+            return Ok(unsafe { File::from_raw_fd(descriptor) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted
+            || crate::nano::CONTROL_C_WAS_PRESSED.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(error);
+        }
+    }
 }
 
 fn open_path(path: &Path) -> io::Result<File> {
@@ -605,6 +640,45 @@ impl StagingFile {
             Self::Capability(file) => file.persist(destination),
         }
     }
+
+    /// Replace the contents of the given file with those of the staging file.
+    #[cfg(not(feature = "tiny"))]
+    fn copy_into(&mut self, destination: &mut File) -> io::Result<()> {
+        self.as_file_mut().seek(SeekFrom::Start(0))?;
+        destination.set_len(0)?;
+        destination.seek(SeekFrom::Start(0))?;
+        io::copy(self.as_file_mut(), destination)?;
+        destination.sync_all()
+    }
+
+    /// Do not remove the staging file, and tell where it is.
+    #[cfg(not(feature = "tiny"))]
+    fn keep(self) -> Option<PathBuf> {
+        match self {
+            Self::Ambient(file) => file.keep().ok().map(|(_, path)| path),
+            Self::Capability(mut file) => {
+                file.installed = true;
+                Some(file.relative_path.clone())
+            }
+        }
+    }
+}
+
+/// Create a file for composing the new contents of the given file: in the
+/// directory for temporary files, or else next to it.
+#[cfg(not(feature = "tiny"))]
+fn create_composition_file(target: &Path) -> io::Result<StagingFile> {
+    const PREFIX: &str = ".nano-prepend.";
+
+    #[cfg(feature = "operatingdir")]
+    let is_confined = with_state(|s| s.operating_dir.is_some());
+    #[cfg(not(feature = "operatingdir"))]
+    let is_confined = false;
+
+    if !is_confined && let Ok(file) = tempfile::Builder::new().prefix(PREFIX).tempfile() {
+        return Ok(StagingFile::Ambient(file));
+    }
+    create_staging_file(usable_parent(target), PREFIX)
 }
 
 fn create_staging_file(parent: &Path, prefix: &str) -> io::Result<StagingFile> {
@@ -738,9 +812,50 @@ pub fn expand_leading_tilde_path(path: &Path) -> PathBuf {
     }
 }
 
-fn set_openfile_filename(openfile: &mut OpenFileStruct, path: PathBuf) {
-    openfile.filename = printable_path(&path);
-    openfile.filename_path = path;
+/// Find the file that a displayed or typed name stands for: expand a leading
+/// tilde, and when a component with replacement characters does not exist, use
+/// the one entry in its directory that gets displayed like that.
+pub fn exact_path(name: impl AsRef<Path>) -> PathBuf {
+    let path = expand_leading_tilde_path(name.as_ref());
+    let is_inexact = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+
+    if !path.to_str().is_some_and(is_inexact) {
+        return path;
+    }
+
+    let mut exact = PathBuf::new();
+    for component in path.components() {
+        let shown = component.as_os_str().to_string_lossy();
+        if is_inexact(&shown) && !path_exists_nofollow(&exact.join(component)).unwrap_or(true) {
+            let folder = if exact.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                exact.as_path()
+            };
+            let mut alikes = confined_read_dir(folder)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.to_string_lossy() == shown);
+            if let (Some(only), None) = (alikes.next(), alikes.next()) {
+                exact.push(only);
+                continue;
+            }
+        }
+        exact.push(component);
+    }
+    exact
+}
+
+/// Set the name of the current buffer.
+fn set_buffer_name(path: PathBuf) {
+    let fullname = get_full_path_buf(&path);
+    with_state_mut(|s| {
+        if let Some(of) = s.openfile.as_mut() {
+            of.filename = printable_path(&path);
+            of.filename_path = path;
+            of.fullname = fullname;
+        }
+    });
 }
 
 fn openfile_filename_path(openfile: &OpenFileStruct) -> Option<&Path> {
@@ -1041,22 +1156,6 @@ fn open_and_check_lockfile(lockfilename: &Path, write_access: bool) -> io::Resul
     Ok(file)
 }
 
-/// Open an existing lock for inspection.  GNU nano reads it with O_RDONLY so
-/// that any readable lock still triggers the "open anyway?" prompt; requiring
-/// write access here would silently skip that prompt whenever the lock is not
-/// writable by us (say, foreign-owned in a shared directory).  A write-capable
-/// descriptor is still preferred so a takeover can reuse it; the flag reports
-/// which one we got.
-#[cfg(not(feature = "tiny"))]
-fn open_existing_lockfile(lockfilename: &Path) -> io::Result<(File, bool)> {
-    match open_and_check_lockfile(lockfilename, true) {
-        Ok(file) => Ok((file, true)),
-        Err(write_error) => open_and_check_lockfile(lockfilename, false)
-            .map(|file| (file, false))
-            .map_err(|_| write_error),
-    }
-}
-
 #[cfg(all(windows, not(feature = "tiny")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WindowsFileIdentity {
@@ -1342,8 +1441,7 @@ pub const SKIPTHISFILE: i32 = -2;
  * First check if a lock file already exists.  If so, and ask_the_user is TRUE,
  * ask whether to open the corresponding file anyway.  Return SKIPTHISFILE when
  * the user answers "No", return the lock filename on success, and return None on
- * failure.  A readable-but-unwritable lock still gets the prompt; after an
- * affirmative answer a failed takeover continues unlocked, as in C.  Rust
+ * failure.  Rust
  * retains the acquired descriptor alongside the pathname, and a special
  * Err(()) means SKIPTHISFILE. */
 #[cfg(not(feature = "tiny"))]
@@ -1378,7 +1476,7 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
         napms(1200);
     } else if lock_exists {
         // Read and parse the lock file
-        match open_existing_lockfile(&lockfilename) {
+        match open_and_check_lockfile(&lockfilename, false) {
             Err(e) => {
                 statusline(
                     MessageType::Alert,
@@ -1386,7 +1484,7 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
                 );
                 return Ok(None);
             }
-            Ok((mut f, writable)) => {
+            Ok(mut f) => {
                 let mut lockbuf = Vec::with_capacity(LOCKSIZE);
                 let readamt = match (&mut f)
                     .take((LOCKSIZE + 1) as u64)
@@ -1461,29 +1559,21 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
                     wipe_statusbar();
                     return Err(());
                 }
-
-                // Override the stale lock through the exact descriptor that we
-                // inspected.  A swapped directory entry is neither unlinked nor
-                // overwritten and causes the identity checks to fail closed.
-                if writable && write_lockfile(&mut f, &lockfilename, filename, false) {
-                    return Ok(Some((lockfilename, f)));
-                }
-                if !writable {
-                    // The lock was only readable (for instance a foreign-owned
-                    // one): reopen the same name for writing -- never creating,
-                    // never following links -- and re-run the identity checks.
-                    drop(f);
-                    if let Ok(mut takeover) = open_and_check_lockfile(&lockfilename, true) {
-                        if write_lockfile(&mut takeover, &lockfilename, filename, false) {
-                            return Ok(Some((lockfilename, takeover)));
-                        }
-                    }
-                }
-                // The user chose to open anyway but the lock could not be
-                // taken over: continue unlocked, like GNU nano when its
-                // write_lockfile fails after an affirmative answer.
             }
         }
+    }
+
+    // Remove the lock that is to be overridden.  Creating the new one fails
+    // when something else has taken the name in the meantime.
+    if lock_exists
+        && let Err(error) = remove_path(&lockfilename)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        statusline(
+            MessageType::Mild,
+            &format!("Error deleting lock file {}: {}", lockfilename_str, error),
+        );
+        return Ok(None);
     }
 
     Ok(create_lockfile(&lockfilename, filename, false).map(|lockfile| (lockfilename, lockfile)))
@@ -1598,7 +1688,7 @@ pub fn has_valid_path(filename: impl AsRef<Path>) -> bool {
     // Check if it's the current directory
     if parentdir_str == "." {
         let current = std::env::current_dir();
-        let gone = current.is_err();
+        let gone = current.is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if gone {
             statusline(MessageType::Alert, "The working directory has disappeared");
             return false;
@@ -1672,6 +1762,7 @@ pub fn has_valid_path(filename: impl AsRef<Path>) -> bool {
                                 MessageType::Mild,
                                 &format!("Directory '{}' is not writable", parentdir_str),
                             );
+                            return false;
                         }
                     }
                 }
@@ -1826,7 +1917,7 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
     }
 
     // The authoritative path; convert to a string only for display.
-    let realname = expand_leading_tilde_path(filename);
+    let realname = exact_path(filename);
     let realname_str = printable_path(&realname);
 
     // Don't try to open directories, character files, or block files.
@@ -1950,9 +2041,9 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
 
     // For a new buffer, store filename and put cursor at start of buffer.
     if descriptor >= 0 && new_one {
+        set_buffer_name(realname.clone());
         with_state_mut(|s| {
             if let Some(ref mut of) = s.openfile {
-                set_openfile_filename(of, realname.clone());
                 let filetop = of.filetop.clone();
                 of.current = filetop;
                 of.current_x = 0;
@@ -2580,8 +2671,11 @@ pub fn read_file_impl<R: Read>(
 // Returns 0=new file, -1=failure, or the file descriptor on success.
 // ---------------------------------------------------------------------------
 pub fn open_file_impl(filename: &Path, new_one: bool, out_file: &mut Option<File>) -> i32 {
-    let full_filename = get_full_path_buf(filename);
-    let resolved: PathBuf = full_filename.unwrap_or_else(|| filename.to_path_buf());
+    // Use the name as given when its absolute form is of no use, for example
+    // because some directory above it may not be read.
+    let resolved: PathBuf = get_full_path_buf(filename)
+        .filter(|full| path_info(full).is_ok())
+        .unwrap_or_else(|| filename.to_path_buf());
 
     // Check if it's a FIFO
     #[cfg(not(feature = "tiny"))]
@@ -2678,13 +2772,6 @@ pub fn get_next_filename_path(name: impl AsRef<Path>, suffix: &str) -> PathBuf {
     }
 
     PathBuf::new()
-}
-
-pub fn get_next_filename(name: &str, suffix: &str) -> String {
-    get_next_filename_path(name, suffix)
-        .into_os_string()
-        .into_string()
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -3763,7 +3850,7 @@ pub fn get_full_path(origpath: &str) -> Option<String> {
     Some(full_path_display(&full))
 }
 
-fn full_path_display(full: &Path) -> String {
+pub(crate) fn full_path_display(full: &Path) -> String {
     let mut display = printable_path(full);
     if full.is_dir() && full.parent().is_some() && !display.ends_with(std::path::MAIN_SEPARATOR) {
         display.push(std::path::MAIN_SEPARATOR);
@@ -4114,30 +4201,53 @@ pub fn copy_file(mut inn: File, mut out: File, close_out: bool) -> i32 {
 // make_backup_of (!NANO_TINY) — create a backup copy of the file
 // C: bool make_backup_of(char *realname, struct stat fileinfo)
 // ---------------------------------------------------------------------------
+/// The name that a file gets in the backup directory: its full path with every
+/// separator replaced by an exclamation mark, like GNU nano does it.  When that
+/// is too long for a file name, only the end of it is used, after a hash that
+/// tells such names apart.
 #[cfg(not(feature = "tiny"))]
-fn backup_path_key(path: &Path) -> String {
-    use std::fmt::Write as _;
+fn flattened_path(path: &Path) -> std::ffi::OsString {
+    // Leave room for a "~.99999".
+    const LONGEST: usize = 255 - 7;
 
-    let mut encoded = String::from("p");
+    #[cfg(unix)]
+    let mut name = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let mut name = path.to_string_lossy().into_owned().into_bytes();
+
+    let digest = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&name)
+    };
+    for byte in &mut name {
+        if *byte == b'/' || (cfg!(windows) && br#"\:?*"<>|"#.contains(byte)) {
+            *byte = b'!';
+        }
+    }
+
+    if name.len() > LONGEST {
+        let mut shortened: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        shortened.push('!');
+        let mut start = name.len() - (LONGEST - shortened.len());
+        // Do not begin halfway a character.
+        while start < name.len() && name[start] & 0xC0 == 0x80 {
+            start += 1;
+        }
+        let mut whole = shortened.into_bytes();
+        whole.extend_from_slice(&name[start..]);
+        name = whole;
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-        for byte in path.as_os_str().as_bytes() {
-            let _ = write!(encoded, "{:02X}", byte);
-        }
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(name)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        for unit in path.as_os_str().encode_wide() {
-            let _ = write!(encoded, "{:04X}", unit);
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    for byte in path.to_string_lossy().as_bytes() {
-        let _ = write!(encoded, "{:02X}", byte);
-    }
-    encoded
+    #[cfg(not(unix))]
+    String::from_utf8_lossy(&name).into_owned().into()
 }
 
 #[cfg(not(feature = "tiny"))]
@@ -4156,7 +4266,8 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
 
     // C tries the backup beside the original once; when that fails it
     // retries inside the home directory before giving up (files.c:1653-1676).
-    let homedir = std::env::var_os("HOME").map(PathBuf::from);
+    crate::utils::get_homedir();
+    let homedir = state().homedir_raw.clone();
     let mut second_attempt = false;
     let mut failure: Option<(String, Option<io::Error>)> = None;
 
@@ -4173,9 +4284,7 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
                 Some(home) => home.clone(),
                 None => break,
             };
-            let lossy = realname.to_string_lossy().into_owned();
-            let tail = crate::utils::tail(&lossy);
-            get_next_filename_path(home.join(tail), "~")
+            get_next_filename_path(home.join(realname.file_name().unwrap_or_default()), "~")
         } else if backup_dir.is_none() {
             // Byte-preserving "<name>~" so a non-UTF-8 file backs up beside itself.
             let mut name = realname.as_os_str().to_os_string();
@@ -4184,16 +4293,13 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
         } else {
             let bd = backup_dir.as_ref().unwrap();
             let source_path = get_full_path_buf(realname).unwrap_or_else(|| realname.to_path_buf());
-            // backup_path_key hex-encodes the path bytes, so the result is plain
-            // ASCII and safe to handle as a string.
-            let thename = backup_path_key(&source_path);
-            let base = Path::new(bd).join(thename).to_string_lossy().into_owned();
-            let next = get_next_filename(&base, "~");
-            if next.is_empty() {
+            let next =
+                get_next_filename_path(Path::new(bd).join(flattened_path(&source_path)), "~");
+            if next.as_os_str().is_empty() {
                 failure = Some(("Too many existing backup files".to_string(), None));
                 break;
             }
-            PathBuf::from(next)
+            next
         };
 
         macro_rules! bail {
@@ -4225,7 +4331,10 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
         };
         let mut original = match original {
             Ok(file) => file,
-            Err(error) => bail!(format!("Cannot read original file: {}", error), error),
+            Err(error) => {
+                failure = Some((format!("Cannot read original file: {}", error), Some(error)));
+                break;
+            }
         };
 
         // Stage beside the destination so the final rename is atomic.  tempfile
@@ -4246,16 +4355,23 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::io::AsRawFd;
             let fd = staging.as_file().as_raw_fd();
-            let ownership = unsafe { libc::fchown(fd, fileinfo.st_uid, fileinfo.st_gid) };
-            if ownership != 0 {
+            // Ignore permission errors: a normal user cannot change the owner,
+            // and the backup was created with just access for the user.
+            let is_fatal = |error: &io::Error| error.raw_os_error() != Some(libc::EPERM);
+            if unsafe { libc::fchown(fd, fileinfo.st_uid, fileinfo.st_gid) } != 0 {
                 let error = io::Error::last_os_error();
-                bail!("Cannot preserve backup ownership".to_string(), error);
+                if is_fatal(&error) {
+                    bail!("Cannot preserve backup ownership".to_string(), error);
+                }
             }
             let permissions = std::fs::Permissions::from_mode(fileinfo.st_mode & 0o7777);
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
+            if let Err(error) = staging.as_file().set_permissions(permissions)
+                && is_fatal(&error)
+            {
                 bail!("Cannot preserve backup permissions".to_string(), error);
             }
 
+            // Failing to set the timestamps is unimportant.
             let times = [
                 libc::timespec {
                     tv_sec: fileinfo.st_atime,
@@ -4266,10 +4382,7 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
                     tv_nsec: fileinfo.st_mtime_nsec,
                 },
             ];
-            if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
-                let error = io::Error::last_os_error();
-                bail!("Cannot preserve backup timestamps".to_string(), error);
-            }
+            let _ = unsafe { libc::futimens(fd, times.as_ptr()) };
         }
 
         if let Err(error) = staging.as_file_mut().flush() {
@@ -4284,10 +4397,9 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
             Err(error) => bail!(format!("Cannot install backup: {}", error), error),
         }
 
+        // Not every file system can sync a directory.
         #[cfg(unix)]
-        if let Err(error) = sync_parent_of(&backupname) {
-            bail!(format!("Cannot sync backup directory: {}", error), error);
-        }
+        let _ = sync_parent_of(&backupname);
 
         return true;
     }
@@ -4494,10 +4606,6 @@ pub fn write_file(
     let mut prepend_staging: Option<StagingFile> = None;
     #[cfg(not(feature = "tiny"))]
     let mut prepend_source: Option<File> = None;
-    #[cfg(all(not(feature = "tiny"), not(unix)))]
-    let mut prepend_permissions: Option<std::fs::Permissions> = None;
-    #[cfg(all(not(feature = "tiny"), unix))]
-    let mut prepend_statinfo: Option<FileStat> = None;
     let mut lineswritten: usize = 0;
 
     #[cfg(not(feature = "tiny"))]
@@ -4507,13 +4615,15 @@ pub fn write_file(
     // here, before the backup, and bound to that object; the backup is then
     // read from the same descriptor.
     #[cfg(not(feature = "tiny"))]
-    let checked = take_checked_target(&realname).filter(|_| {
+    let checked = take_checked_target(&realname).filter(|checked| {
         normal
             && thefile.is_none()
-            && matches!(
-                method,
-                KindOfWritingType::Overwrite | KindOfWritingType::Append
-            )
+            && match method {
+                KindOfWritingType::Overwrite | KindOfWritingType::Append => true,
+                // Prepending to a file that does not exist must fail, not create it.
+                KindOfWritingType::Prepend => matches!(checked, CheckedTarget::Existing { .. }),
+                _ => false,
+            }
     });
     #[cfg(not(feature = "tiny"))]
     let mut bound_file: Option<File> = None;
@@ -4521,9 +4631,10 @@ pub fn write_file(
     if let Some(checked) = checked {
         block_sigwinch(true);
         install_handler_for_Ctrl_C();
-        // Read access only serves the backup, which is never made of a FIFO;
-        // O_RDWR would also stop the open from waiting for the FIFO's reader.
-        let readable = ISSET!(MAKE_BACKUP)
+        // Read access only serves the backup and prepending, neither of which
+        // is done with a FIFO; O_RDWR would also stop the open from waiting
+        // for the FIFO's reader.
+        let readable = (ISSET!(MAKE_BACKUP) || method == KindOfWritingType::Prepend)
             && !path_info(&realname)
                 .map(|info| info.is_fifo)
                 .unwrap_or(false);
@@ -4532,6 +4643,10 @@ pub fn write_file(
         block_sigwinch(false);
         match opened {
             Ok(file) => bound_file = Some(file),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                statusline(MessageType::Alert, "Interrupted");
+                return false;
+            }
             Err(e) => {
                 statusline(
                     MessageType::Alert,
@@ -4572,9 +4687,8 @@ pub fn write_file(
         }
     }
 
-    // Build a prepend result in a same-directory staging file.  The live
-    // destination is not opened for writing until the complete candidate has
-    // been flushed, synced, and atomically installed.
+    // When prepending, first compose the result in a temporary file.  The
+    // destination is written only when that result is complete.
     #[cfg(not(feature = "tiny"))]
     if method == KindOfWritingType::Prepend {
         let is_fifo = path_info(&realname)
@@ -4598,25 +4712,12 @@ pub fn write_file(
             }
             Ok(f) => f,
         };
-        #[cfg(not(unix))]
-        {
-            prepend_permissions = source
-                .metadata()
-                .ok()
-                .map(|metadata| metadata.permissions());
-        }
-        #[cfg(unix)]
-        {
-            prepend_statinfo = stat_with_alloc(&realname);
-        }
-
-        let parent = usable_parent(&realname);
-        prepend_staging = match create_staging_file(parent, ".nano-prepend.") {
+        prepend_staging = match create_composition_file(&realname) {
             Ok(file) => Some(file),
             Err(error) => {
                 statusline(
                     MessageType::Alert,
-                    &format!("Error creating prepend staging file: {}", error),
+                    &format!("Error writing temp file: {}", error),
                 );
                 return false;
             }
@@ -4651,6 +4752,10 @@ pub fn write_file(
     };
     #[cfg(feature = "tiny")]
     let staged_output: Option<File> = None;
+    #[cfg(not(feature = "tiny"))]
+    let prepend_target = (method == KindOfWritingType::Prepend)
+        .then(|| bound_file.take())
+        .flatten();
     #[cfg(not(feature = "tiny"))]
     let staged_output = staged_output.or(bound_file);
 
@@ -4789,8 +4894,7 @@ pub fn write_file(
             (res, nb.next.is_some(), nb.data.is_empty(), nb.next.clone())
         };
 
-        if data_res.is_err() {
-            let e = io::Error::last_os_error();
+        if let Err(e) = data_res {
             statusline(
                 MessageType::Alert,
                 &format!("Error writing {}: {}", realname_str, e),
@@ -4815,8 +4919,7 @@ pub fn write_file(
         #[cfg(feature = "tiny")]
         let separator = b"\n".as_slice();
 
-        if writer.write_all(separator).is_err() {
-            let e = io::Error::last_os_error();
+        if let Err(e) = writer.write_all(separator) {
             statusline(
                 MessageType::Alert,
                 &format!("Error writing {}: {}", realname_str, e),
@@ -4850,8 +4953,7 @@ pub fn write_file(
                         return false;
                     }
                 };
-                if writer.write_all(&buf[..n]).is_err() {
-                    let e = io::Error::last_os_error();
+                if let Err(e) = writer.write_all(&buf[..n]) {
                     statusline(
                         MessageType::Alert,
                         &format!("Error writing {}: {}", realname_str, e),
@@ -4935,79 +5037,30 @@ pub fn write_file(
             }
         };
 
-        #[cfg(unix)]
-        if let Some(info) = prepend_statinfo.as_ref() {
-            use std::os::unix::fs::PermissionsExt;
-            use std::os::unix::io::AsRawFd;
-            let fd = staging.as_file().as_raw_fd();
-            if unsafe { libc::fchown(fd, info.st_uid, info.st_gid) } != 0 {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving ownership of {}: {}",
-                        realname_str,
-                        io::Error::last_os_error()
-                    ),
-                );
-                return false;
-            }
-            let permissions = std::fs::Permissions::from_mode(info.st_mode & 0o7777);
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving permissions of {}: {}",
-                        realname_str, error
-                    ),
-                );
-                return false;
-            }
+        // Write to the file itself, instead of replacing it, so that symbolic
+        // and hard links, the owner and other attributes stay as they are.
+        let outcome = match prepend_target {
+            Some(target) => Ok(target),
+            None => open_path_with(
+                &realname,
+                PathOpenOptions {
+                    write: true,
+                    ..PathOpenOptions::default()
+                },
+            ),
         }
+        .and_then(|mut target| staging.copy_into(&mut target).map(|_| target));
 
-        #[cfg(not(unix))]
-        if let Some(permissions) = prepend_permissions.take() {
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving permissions of {}: {}",
-                        realname_str, error
-                    ),
-                );
-                return false;
-            }
-        }
-
-        if let Err(error) = staging
-            .as_file_mut()
-            .flush()
-            .and_then(|_| staging.as_file().sync_all())
-        {
-            statusline(
-                MessageType::Alert,
-                &format!("Error syncing {}: {}", realname_str, error),
-            );
-            return false;
-        }
-
-        match staging.persist(&realname) {
-            Ok(file) => written_stat = file_stat_of(&file),
+        match outcome {
+            Ok(target) => written_stat = file_stat_of(&target),
             Err(error) => {
+                let refuge = staging.keep().unwrap_or_default();
                 statusline(
                     MessageType::Alert,
-                    &format!("Error installing {}: {}", realname_str, error),
+                    &format!("{}; the full text is in {}", error, refuge.display()),
                 );
                 return false;
             }
-        }
-
-        #[cfg(unix)]
-        if let Err(error) = sync_parent_of(&realname) {
-            statusline(
-                MessageType::Alert,
-                &format!("Error syncing directory for {}: {}", realname_str, error),
-            );
-            return false;
         }
     }
 
@@ -5059,11 +5112,7 @@ pub fn write_file(
                 }
             }
 
-            with_state_mut(|s| {
-                if let Some(ref mut of) = s.openfile {
-                    set_openfile_filename(of, realname.clone());
-                }
-            });
+            set_buffer_name(realname.clone());
 
             #[cfg(feature = "color")]
             {
@@ -5504,39 +5553,22 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
         // else (#79).
         #[cfg(not(feature = "tiny"))]
         {
-            checked = if method == KindOfWritingType::Prepend {
-                None
-            } else {
-                checked_target_of(&answer_target_path(&answer2))
-            };
+            checked = checked_target_of(&answer_target_path(&answer2));
         }
 
         if method == KindOfWritingType::Overwrite {
-            let full_answer = get_full_path(&answer2);
-            let of_filename = with_state(|s| s.openfile.as_ref().map(|of| of.filename.clone()));
-            let full_filename = of_filename.and_then(|name| get_full_path(&name));
-            let of_filename_empty = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|of| of.filename.is_empty())
-                    .unwrap_or(true)
+            // The file that will be written.
+            let target = answer_target_path(&answer2);
+            let full_answer = get_full_path_buf(&target);
+            let name_exists = path_exists_nofollow(&target).unwrap_or(false);
+            let do_warning = with_state(|s| {
+                let of = s.openfile.as_ref().expect("an open buffer");
+                match (&full_answer, &of.fullname) {
+                    _ if of.filename.is_empty() => name_exists,
+                    (Some(full_answer), Some(fullname)) => full_answer != fullname,
+                    _ => answer2 != of.filename,
+                }
             });
-            let answer_path = full_answer.as_deref().unwrap_or(&answer2);
-            let of_filename_string: String = full_filename.clone().unwrap_or_else(|| {
-                with_state(|s| {
-                    s.openfile
-                        .as_ref()
-                        .map(|of| of.filename.clone())
-                        .unwrap_or_default()
-                })
-            });
-            let of_path: &str = &of_filename_string;
-            let name_exists = path_exists_nofollow(Path::new(answer_path)).unwrap_or(false);
-            let do_warning = if of_filename_empty {
-                name_exists
-            } else {
-                answer_path != of_path
-            };
 
             if do_warning {
                 let restricted = ISSET!(RESTRICTED);
@@ -5597,7 +5629,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                         });
 
                         if stat_changed {
-                            let new_st = stat_with_alloc(&answer2);
+                            let new_st = stat_with_alloc(&target);
                             let changed = new_st
                                 .as_ref()
                                 .map(|ns| {
@@ -5694,7 +5726,7 @@ fn answer_target_path(answer: &str) -> PathBuf {
             }
         })
     })
-    .unwrap_or_else(|| PathBuf::from(answer))
+    .unwrap_or_else(|| exact_path(answer))
 }
 
 /* C: void do_writeout(void)
@@ -5796,8 +5828,7 @@ pub fn diralphasort(a: &str, b: &str) -> std::cmp::Ordering {
 // ---------------------------------------------------------------------------
 #[cfg(feature = "tabcomp")]
 pub fn is_dir(path: &str) -> bool {
-    let expanded = expand_leading_tilde(path);
-    confined_is_dir(&expanded).unwrap_or(false)
+    confined_is_dir(exact_path(path)).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -5874,7 +5905,7 @@ pub fn filename_completion(morsel: &str) -> Vec<String> {
         (present_path.clone(), morsel.to_string())
     };
 
-    let dir = match confined_read_dir(&dirname) {
+    let dir = match confined_read_dir(exact_path(&dirname)) {
         Err(_) => {
             beep();
             return matches;
@@ -6032,8 +6063,6 @@ mod tests {
     use crate::definitions::{FormatType, LineData};
     use proptest::prelude::*;
 
-    #[cfg(all(unix, not(feature = "tiny")))]
-    use super::open_existing_lockfile;
     #[cfg(all(not(feature = "tiny"), any(unix, windows)))]
     use super::{create_lockfile, delete_lockfile, open_lockfile_for_create, write_lockfile};
     use super::{
@@ -6450,14 +6479,22 @@ mod tests {
 
     #[cfg(not(feature = "tiny"))]
     #[test]
-    fn backup_path_encoding_is_separator_free_and_collision_safe() {
-        use super::backup_path_key;
+    fn backup_names_look_like_those_of_gnu_nano_and_always_fit() {
+        use super::flattened_path;
 
-        let nested = backup_path_key(Path::new("directory/file"));
-        let punctuation = backup_path_key(Path::new("directory!file"));
-        assert_ne!(nested, punctuation);
-        assert!(!nested.contains(['/', '\\']));
-        assert!(!punctuation.contains(['/', '\\']));
+        assert_eq!(
+            flattened_path(Path::new("/home/me/notes.txt")),
+            "!home!me!notes.txt"
+        );
+
+        let deep = format!("/{}/notes", "directory é/".repeat(40));
+        let deeper = format!("/x{deep}");
+        let name = flattened_path(Path::new(&deep));
+        assert!(name.len() <= 255 - "~.99999".len());
+        let name = name.to_str().unwrap();
+        assert!(name.ends_with("!directory é!!notes"));
+        assert!(!name.contains('/'));
+        assert_ne!(name, flattened_path(Path::new(&deeper)).to_str().unwrap());
     }
 
     struct InterruptedOnce {
@@ -6806,28 +6843,23 @@ mod tests {
         std::fs::write(&victim, b"do not truncate").unwrap();
         symlink(&victim, &link).unwrap();
         assert!(open_lockfile_for_create(&link).is_err());
-        assert!(open_existing_lockfile(&link).is_err());
+        assert!(super::open_and_check_lockfile(&link, false).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"do not truncate");
     }
 
     #[cfg(all(unix, not(feature = "tiny")))]
     #[test]
-    fn existing_valid_lock_reopens_write_capable_for_takeover() {
+    fn an_existing_lock_is_replaced_by_our_own() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("document");
-        std::fs::write(&target, b"content\n").unwrap();
+        let document = directory.path().join("document");
+        let lock_path = directory.path().join(".document.swp");
+        std::fs::write(&lock_path, b"a stale lock of another editor").unwrap();
 
-        // A well-formed lock must inspect as write-capable so an "open
-        // anyway?" answer can take it over through the same descriptor.
-        // (Issue #57: inspection used to demand write access up front, so a
-        // readable-but-unwritable lock skipped the prompt entirely.)
-        let (lock_path, held) = super::do_lockfile(&target, false)
-            .unwrap()
-            .expect("lock creation should succeed");
-        drop(held);
-
-        let (_file, writable) = open_existing_lockfile(&lock_path).unwrap();
-        assert!(writable);
+        let (path, file) = super::do_lockfile(&document, false).unwrap().unwrap();
+        assert_eq!(path, lock_path);
+        let contents = std::fs::read(&lock_path).unwrap();
+        assert_eq!(contents[..2], [0x62, 0x30]);
+        assert!(super::delete_lockfile(&lock_path, Some(&file)));
     }
 
     #[cfg(all(unix, not(feature = "tiny")))]

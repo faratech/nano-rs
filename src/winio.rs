@@ -4306,6 +4306,8 @@ pub fn statusline(importance: MessageType, msg: &str) {
                     .borrow_mut()
                     .push((alert_pair, col, "...".to_string()))
             });
+            napms(100);
+            beep();
         }
         return;
     }

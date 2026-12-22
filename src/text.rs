@@ -271,15 +271,22 @@ fn read_file<R: std::io::Read>(file: R, is_new_file: bool, filename: &str, undoa
     crate::files::read_file_impl(file, is_new_file, filename, undoable)
 }
 
-/// C: write_file(name, stream, temporary, kind, notes) — write buffer to file.
-fn write_file_to(name: &str, temporary: bool) -> bool {
-    crate::files::write_file(name, None, temporary, KindOfWritingType::Overwrite, NONOTES)
+/// Write the buffer to an opened temporary file.  Opening it again by name
+/// would fail when an operating directory is in force.
+fn write_buffer_to_temp(name: &str, stream: std::fs::File) -> bool {
+    crate::files::write_file(
+        name,
+        Some(stream),
+        TEMPORARY,
+        KindOfWritingType::Overwrite,
+        NONOTES,
+    )
 }
 
-/// C: write_region_to_file — write marked region to a temp file.
+/// Write the marked region to an opened temporary file.
 #[cfg(not(feature = "tiny"))]
-fn write_region_to_file_to(name: &str, temporary: bool) -> bool {
-    crate::files::write_region_to_file(name, None, temporary, KindOfWritingType::Overwrite)
+fn write_region_to_temp(name: &str, stream: std::fs::File) -> bool {
+    crate::files::write_region_to_file(name, Some(stream), TEMPORARY, KindOfWritingType::Overwrite)
 }
 
 /// C: write_it_out(exiting, withprompt) — interactively save file.
@@ -4547,7 +4554,7 @@ pub fn do_spell() {
         return;
     }
 
-    let (temp_name, _stream) = match crate::files::safe_tempfile() {
+    let (temp_name, stream) = match crate::files::safe_tempfile() {
         Some(pair) => pair,
         None => {
             statusline(
@@ -4568,14 +4575,14 @@ pub fn do_spell() {
                 .unwrap_or(false)
         });
         if in_mark {
-            okay = write_region_to_file_to(&temp_name, TEMPORARY);
+            okay = write_region_to_temp(&temp_name, stream);
         } else {
-            okay = write_file_to(&temp_name, TEMPORARY);
+            okay = write_buffer_to_temp(&temp_name, stream);
         }
     }
     #[cfg(feature = "tiny")]
     {
-        okay = write_file_to(&temp_name, TEMPORARY);
+        okay = write_buffer_to_temp(&temp_name, stream);
     }
 
     if !okay {
@@ -4990,7 +4997,7 @@ pub fn do_formatter() {
         }
     });
 
-    let (temp_name, _stream) = match crate::files::safe_tempfile() {
+    let (temp_name, stream) = match crate::files::safe_tempfile() {
         Some(pair) => pair,
         None => {
             statusline(MessageType::Alert, tr!("Error writing temp file"));
@@ -4998,7 +5005,7 @@ pub fn do_formatter() {
         }
     };
 
-    let okay = write_file_to(&temp_name, TEMPORARY);
+    let okay = write_buffer_to_temp(&temp_name, stream);
 
     if !okay {
         statusline(MessageType::Alert, tr!("Error writing temp file"));

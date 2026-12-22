@@ -433,31 +433,12 @@ parentheses:\n\n")),
             // Show the first two shortcuts (if any) for each function.
             for sc in &st.sclist {
                 if (sc.menus as u32 & currmenu) != 0 && sc.func == f.func && !sc.keystr.is_empty() {
-                    let has_arrow = sc.keystr.contains('\u{2192}')
-                        || sc.keystr.contains('\u{2190}')
-                        || sc.keystr.contains('\u{2191}')
-                        || sc.keystr.contains('\u{2193}')
-                        // Generic 3-byte UTF-8 check matching strstr(s, "\xE2"):
-                        || sc.keystr.as_bytes().iter().any(|&b| b == 0xE2);
-
+                    // Make the first column 7 cells wide and the second 10.
                     tally += 1;
                     if tally == 1 {
-                        // First keystroke: pad to 7 printable cells.
-                        // With arrow: use 9 bytes of padding column width.
-                        if has_arrow {
-                            shortcut_col.push_str(&format!("{:<9}", sc.keystr));
-                        } else {
-                            shortcut_col.push_str(&format!("{:<7}", sc.keystr));
-                        }
+                        shortcut_col.push_str(&format!("{:<7}", sc.keystr));
                     } else {
-                        // Second keystroke: parens hug the key, then trailing spaces
-                        // (C: "(%s)       "), not padding INSIDE the parens.  Same
-                        // total field width as before: 12 cells with an arrow, else 10.
-                        let total: usize = if has_arrow { 12 } else { 10 };
-                        let content = format!("({})", sc.keystr);
-                        let pad = total.saturating_sub(content.chars().count());
-                        shortcut_col.push_str(&content);
-                        shortcut_col.push_str(&" ".repeat(pad));
+                        shortcut_col.push_str(&format!("{:<10}", format!("({})", sc.keystr)));
                         break;
                     }
                 }

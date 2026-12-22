@@ -1087,6 +1087,11 @@ pub fn make_a_note(_signal: i32) {
 /* C: void install_handler_for_Ctrl_C(void) */
 pub fn install_handler_for_Ctrl_C() {
     CONTROL_C_WAS_PRESSED.store(false, Ordering::SeqCst);
+    // In raw mode, ^C must be made to generate a SIGINT.  Outside of it, leave
+    // the settings alone: they are what gets restored when nano exits.
+    if winio::terminal_is_active() {
+        enable_kb_interrupt();
+    }
     // Deliberately omit SA_RESTART: a Ctrl-C must wake a blocking FIFO/stdin
     // read so the reader can observe CONTROL_C_WAS_PRESSED promptly.
     #[cfg(unix)]
@@ -1104,6 +1109,9 @@ pub fn restore_handler_for_Ctrl_C() {
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
+    }
+    if winio::terminal_is_active() {
+        disable_kb_interrupt();
     }
 }
 
@@ -2154,7 +2162,7 @@ pub fn toggle_this(flag: u32) {
         f if f == NO_HELP => {
             // C compares against LINES (the full terminal height), not
             // editwinrows + midwin.y, which omits the footer rows.
-            let lines = winio::terminal_size().1 as i32;
+            let lines = winio::screen_rows() as i32;
             let (zero, minibar) = with_state(|s| (s.flag_isset(ZERO), s.flag_isset(MINIBAR)));
             let minimum = if zero {
                 3
@@ -2172,7 +2180,7 @@ pub fn toggle_this(flag: u32) {
             winio::draw_all_subwindows();
         }
         f if f == CONSTANT_SHOW => {
-            let lines = winio::terminal_size().1 as i32;
+            let lines = winio::screen_rows() as i32;
             let (zero, minibar) = with_state(|s| (s.flag_isset(ZERO), s.flag_isset(MINIBAR)));
             if lines == 1 {
                 winio::statusline(MessageType::Ahem, "Too tiny");

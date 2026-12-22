@@ -204,8 +204,9 @@ pub fn browser_refresh() {
         // Build file info string: "--" for symlink/missing, "(dir)", or size.
         let info: String = {
             use std::fs;
-            let lstat_res = fs::symlink_metadata(filepath);
-            let stat_res = fs::metadata(filepath);
+            let filepath = crate::files::exact_path(filepath);
+            let lstat_res = fs::symlink_metadata(&filepath);
+            let stat_res = fs::metadata(&filepath);
 
             let is_symlink = lstat_res
                 .as_ref()
@@ -516,7 +517,7 @@ fn shortcut_toggle_for(kbinput: i32) -> i32 {
 #[cfg(feature = "browser")]
 pub fn browse(initial_path: String) -> Option<String> {
     use crate::files::{
-        confined_is_dir, confined_read_dir, expand_leading_tilde, get_full_path,
+        confined_is_dir, confined_read_dir, exact_path, expand_leading_tilde, get_full_path_buf,
         outside_of_confinement,
     };
     use crate::global::{
@@ -536,15 +537,14 @@ pub fn browse(initial_path: String) -> Option<String> {
     // Outer loop: re-read directory on navigation or resize.
     'reload: loop {
         // Canonicalize path.
-        let full = get_full_path(&path);
-        if let Some(fp) = full {
-            path = fp;
+        if let Some(full) = get_full_path_buf(&exact_path(&path)) {
+            path = crate::files::full_path_display(&full);
         }
 
         let dir_entries: Result<Vec<String>, std::io::Error> = (|| {
             let mut v: Vec<String> = Vec::new();
             v.push(path_join_display(&path, ".."));
-            let rd = confined_read_dir(&path)?;
+            let rd = confined_read_dir(exact_path(&path))?;
             for entry in rd {
                 let name = entry.to_string_lossy().to_string();
                 // Skip the useless "." item.
@@ -886,7 +886,7 @@ pub fn browse(initial_path: String) -> Option<String> {
                 }
 
                 // If for some reason the file is inaccessible, complain.
-                match confined_is_dir(&selected_file) {
+                match confined_is_dir(exact_path(&selected_file)) {
                     Err(e) => {
                         let msg = format!("Error reading {}: {}", selected_file, e);
                         statusline(MessageType::Alert, &msg);
@@ -1023,19 +1023,19 @@ fn browser_index_for_click(
 // ---------------------------------------------------------------------------
 #[cfg(feature = "browser")]
 pub fn browse_in(inpath: &str) -> Option<String> {
-    use crate::files::{confined_is_dir, expand_leading_tilde, outside_of_confinement};
+    use crate::files::{confined_is_dir, exact_path, expand_leading_tilde, outside_of_confinement};
 
     let mut path = expand_leading_tilde(inpath);
 
     // If path is not a directory, try to strip a filename from it.
-    let needs_strip = confined_is_dir(&path)
+    let needs_strip = confined_is_dir(exact_path(&path))
         .map(|is_directory| !is_directory)
         .unwrap_or(true);
 
     if needs_strip {
         path = strip_last_component(&path);
 
-        let still_not_dir = confined_is_dir(&path)
+        let still_not_dir = confined_is_dir(exact_path(&path))
             .map(|is_directory| !is_directory)
             .unwrap_or(true);
 
