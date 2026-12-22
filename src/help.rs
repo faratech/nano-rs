@@ -249,9 +249,9 @@ current file buffer at the current cursor \
 location.\n\n If you have compiled nano with multiple \
 file buffer support, and enable multiple file buffers \
 with the -F or --multibuffer command line flags, the \
-Meta-F toggle, or a nanorc file, inserting a file \
+M-F toggle, or a nanorc file, inserting a file \
 will cause it to be loaded into a separate buffer \
-(use Meta-< and > to switch between file buffers).  "),
+(use M-, and M-. to switch between file buffers).  "),
                 Some(tr!("If you need another blank buffer, do not enter \
 any filename, or type in a nonexistent filename at \
 the prompt and press Enter.\n\n The following \
@@ -320,16 +320,14 @@ To Directory mode:\n\n"),
         // ---- ENABLE_SPELLER ----
         else if cfg!(feature = "speller") && currmenu == MSPELL {
             (
-                tr!("Spell Check Help Text\n\n \
-The spell checker checks the spelling of all text in \
-the current file.  When an unknown word is \
-encountered, it is highlighted and a replacement can \
-be edited.  It will then prompt to replace every \
-instance of the given misspelled word in the current \
-file, or, if you have selected text with the mark, in \
-the selected text.\n\n The following function keys \
-are available in Spell Check mode:\n\n"),
-                None,
+                tr!("=== Spelling correction ===\n\n \
+The spell checker has examined the spelling of all text \
+in the current buffer or marked region.  An unknown word \
+has been encountered -- it is highlighted and a replacement \
+can now be edited.  After this you will be asked whether \
+to replace each instance of that unknown word.\n\n"),
+                Some(tr!(" The following function keys \
+are available at this prompt:\n\n")),
                 None,
             )
         }
@@ -463,44 +461,28 @@ parentheses:\n\n")),
             }
         }
 
-        // ------------------------------------------------------------------
-        // For the main menu, also append the toggles in ordinal order.
-        // (#ifndef NANO_TINY)
-        // ------------------------------------------------------------------
+        // In the main help text, show the toggles in their original order.
         #[cfg(not(feature = "tiny"))]
         if currmenu == MMAIN {
-            // Determine the maximum ordinal.
-            let mut maximum: i32 = 0;
-            for sc in &st.sclist {
-                if sc.toggle != 0 && sc.ordinal > maximum {
-                    maximum = sc.ordinal;
-                }
-            }
-
-            // Now show them in the original order.
-            let mut counter: i32 = 0;
-            while counter < maximum {
-                counter += 1;
-                for sc2 in &st.sclist {
-                    if sc2.toggle != 0 && sc2.ordinal == counter {
-                        let keystr = if (sc2.menus as u32 & MMAIN) != 0 {
-                            sc2.keystr
-                        } else {
-                            ""
-                        };
-                        let epithet = crate::global::epithet_of_flag(sc2.toggle as u32);
-                        text.push_str(&format!(
-                            "{}\t\t {} {}\n",
-                            keystr,
-                            epithet,
-                            tr!("enable/disable")
-                        ));
-                        // Add a blank line between two groups (after NO_SYNTAX).
-                        if sc2.toggle as u32 == NO_SYNTAX {
-                            text.push('\n');
-                        }
-                        break;
-                    }
+            for flag in ZERO..=USE_MOUSE {
+                let Some(sc) = st.sclist.iter().find(|sc| sc.toggle as u32 == flag) else {
+                    continue;
+                };
+                let keystr = if (sc.menus as u32 & MMAIN) != 0 {
+                    sc.keystr
+                } else {
+                    ""
+                };
+                let epithet = crate::global::epithet_of_flag(flag);
+                text.push_str(&format!(
+                    "{}\t\t {} {}\n",
+                    keystr,
+                    epithet,
+                    tr!("enable/disable")
+                ));
+                // Add blank lines in three places, to separate four grouplets.
+                if [LINE_NUMBERS, SOFTWRAP, AUTOINDENT].contains(&flag) {
+                    text.push('\n');
                 }
             }
         }
@@ -690,6 +672,9 @@ pub fn show_help() {
 
     #[cfg(feature = "linenumbers")]
     let was_margin = STATE.with(|s| s.borrow().margin);
+
+    #[cfg(not(feature = "tiny"))]
+    let was_lighted = STATE.with(|s| std::mem::take(&mut s.borrow_mut().spotlighted));
 
     #[cfg(feature = "color")]
     let was_syntax = STATE.with(|s| s.borrow().syntaxstr.clone());
@@ -955,6 +940,9 @@ pub fn show_help() {
 
     STATE.with(|s| s.borrow_mut().tabsize = was_tabsize);
 
+    #[cfg(not(feature = "tiny"))]
+    STATE.with(|s| s.borrow_mut().spotlighted = was_lighted);
+
     #[cfg(feature = "color")]
     STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -1054,7 +1042,7 @@ pub fn do_help() {
     {
         let currmenu: u32 = STATE.with(|s| s.borrow().currmenu);
         if (currmenu & (MMAIN | MBROWSER)) != 0 {
-            crate::winio::statusline(MessageType::Info, tr!("^W = Ctrl+W    M-W = Alt+W"));
+            crate::winio::statusline(MessageType::Info, tr!("^F = Ctrl+F    M-F = Alt+F"));
         } else {
             // beep — stub
         }

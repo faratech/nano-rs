@@ -225,7 +225,7 @@ impl PartialEq<LineData> for &str {
 /// written into lock files / the credits screen for compatibility). This is
 /// distinct from the nano-rs release version, which is the crate version
 /// (`CARGO_PKG_VERSION`) and is what release tags and the self-updater track.
-pub const GNU_NANO_VERSION: &str = "9.0.0";
+pub const GNU_NANO_VERSION: &str = "9.4";
 
 // ---------------------------------------------------------------------------
 // Platform / path constants
@@ -263,7 +263,6 @@ pub const NORMAL: bool = true;
 pub const SPECIAL: bool = false;
 pub const TEMPORARY: bool = false;
 
-pub const ANNOTATE: bool = true;
 pub const NONOTES: bool = false;
 
 pub const PRUNE_DUPLICATE: bool = true;
@@ -480,8 +479,6 @@ pub enum FormatType {
     NixFile,
     /// DOS/Windows (CRLF) line endings.
     DosFile,
-    /// Classic Mac (CR-only) line endings.
-    MacFile,
 }
 
 impl Default for FormatType {
@@ -590,26 +587,28 @@ pub const TITLE_BAR: usize = 0;
 pub const LINE_NUMBER: usize = 1;
 /// Index for the guide stripe.
 pub const GUIDE_STRIPE: usize = 2;
+/// Index for the "<" and ">" that mark text beyond the edges.
+pub const SIDE_ARROW: usize = 3;
 /// Index for the scroll bar.
-pub const SCROLL_BAR: usize = 3;
+pub const SCROLL_BAR: usize = 4;
 /// Index for selected (marked) text.
-pub const SELECTED_TEXT: usize = 4;
+pub const SELECTED_TEXT: usize = 5;
 /// Index for spotlighted (found) text.
-pub const SPOTLIGHTED: usize = 5;
+pub const SPOTLIGHTED: usize = 6;
 /// Index for the mini info bar.
-pub const MINI_INFOBAR: usize = 6;
+pub const MINI_INFOBAR: usize = 7;
 /// Index for the prompt bar.
-pub const PROMPT_BAR: usize = 7;
+pub const PROMPT_BAR: usize = 8;
 /// Index for the status bar.
-pub const STATUS_BAR: usize = 8;
+pub const STATUS_BAR: usize = 9;
 /// Index for error messages.
-pub const ERROR_MESSAGE: usize = 9;
+pub const ERROR_MESSAGE: usize = 10;
 /// Index for key-combo display.
-pub const KEY_COMBO: usize = 10;
+pub const KEY_COMBO: usize = 11;
 /// Index for function-tag display.
-pub const FUNCTION_TAG: usize = 11;
+pub const FUNCTION_TAG: usize = 12;
 /// Total number of independently colorable interface elements.
-pub const NUMBER_OF_ELEMENTS: usize = 12;
+pub const NUMBER_OF_ELEMENTS: usize = 13;
 
 // ---------------------------------------------------------------------------
 // Runtime flags (stored in the flags[] array).
@@ -617,57 +616,60 @@ pub const NUMBER_OF_ELEMENTS: usize = 12;
 // ---------------------------------------------------------------------------
 
 pub const DONTUSE: u32 = 0;
-pub const CASE_SENSITIVE: u32 = 1;
-pub const CONSTANT_SHOW: u32 = 2;
-pub const NO_HELP: u32 = 3;
-pub const NO_WRAP: u32 = 4;
-pub const AUTOINDENT: u32 = 5;
-pub const VIEW_MODE: u32 = 6;
-pub const USE_MOUSE: u32 = 7;
-pub const USE_REGEXP: u32 = 8;
-pub const SAVE_ON_EXIT: u32 = 9;
-pub const CUT_FROM_CURSOR: u32 = 10;
-pub const BACKWARDS_SEARCH: u32 = 11;
-pub const MULTIBUFFER: u32 = 12;
-pub const REBIND_DELETE: u32 = 13;
-pub const RAW_SEQUENCES: u32 = 14;
-pub const NO_CONVERT: u32 = 15;
-pub const MAKE_BACKUP: u32 = 16;
-pub const INSECURE_BACKUP: u32 = 17;
-pub const NO_SYNTAX: u32 = 18;
-pub const PRESERVE: u32 = 19;
-pub const HISTORYLOG: u32 = 20;
-pub const RESTRICTED: u32 = 21;
-pub const SMART_HOME: u32 = 22;
-pub const WHITESPACE_DISPLAY: u32 = 23;
-pub const TABS_TO_SPACES: u32 = 24;
-pub const QUICK_BLANK: u32 = 25;
-pub const WORD_BOUNDS: u32 = 26;
-pub const NO_NEWLINES: u32 = 27;
-pub const BOLD_TEXT: u32 = 28;
-pub const SOFTWRAP: u32 = 29;
-pub const POSITIONLOG: u32 = 30;
-pub const LOCKING: u32 = 31;
-pub const NOREAD_MODE: u32 = 32;
-pub const MAKE_IT_UNIX: u32 = 33;
-pub const TRIM_BLANKS: u32 = 34;
-pub const SHOW_CURSOR: u32 = 35;
-pub const LINE_NUMBERS: u32 = 36;
-pub const AT_BLANKS: u32 = 37;
-pub const AFTER_ENDS: u32 = 38;
-pub const LET_THEM_ZAP: u32 = 39;
-pub const BREAK_LONG_LINES: u32 = 40;
-pub const JUMPY_SCROLLING: u32 = 41;
-pub const EMPTY_LINE: u32 = 42;
-pub const INDICATOR: u32 = 43;
-pub const BOOKSTYLE: u32 = 44;
-pub const COLON_PARSING: u32 = 45;
-pub const STATEFLAGS: u32 = 46;
-pub const USE_MAGIC: u32 = 47;
-pub const MINIBAR: u32 = 48;
-pub const ZERO: u32 = 49;
-pub const MODERN_BINDINGS: u32 = 50;
-pub const SOLO_SIDESCROLL: u32 = 51;
+// The thirteen flags that can be toggled come first, in the order in which
+// the help viewer shows them.
+pub const ZERO: u32 = 1;
+pub const NO_HELP: u32 = 2;
+pub const CONSTANT_SHOW: u32 = 3;
+pub const LINE_NUMBERS: u32 = 4;
+pub const WHITESPACE_DISPLAY: u32 = 5;
+pub const NO_SYNTAX: u32 = 6;
+pub const SOFTWRAP: u32 = 7;
+pub const BREAK_LONG_LINES: u32 = 8;
+pub const TABS_TO_SPACES: u32 = 9;
+pub const AUTOINDENT: u32 = 10;
+pub const SMART_HOME: u32 = 11;
+pub const CUT_FROM_CURSOR: u32 = 12;
+pub const USE_MOUSE: u32 = 13;
+
+pub const CASE_SENSITIVE: u32 = 14;
+pub const USE_REGEXP: u32 = 15;
+pub const BACKWARDS_SEARCH: u32 = 16;
+pub const COLON_PARSING: u32 = 17;
+pub const NOREAD_MODE: u32 = 18;
+pub const LOCKING: u32 = 19;
+pub const RESTRICTED: u32 = 20;
+pub const VIEW_MODE: u32 = 21;
+pub const USE_MAGIC: u32 = 22;
+pub const NEW_BUFFER: u32 = 23;
+pub const NO_CONVERT: u32 = 24;
+pub const NO_NEWLINES: u32 = 25;
+pub const HISTORYLOG: u32 = 26;
+pub const POSITIONLOG: u32 = 27;
+pub const MAKE_BACKUP: u32 = 28;
+pub const INSECURE_BACKUP: u32 = 29;
+pub const SAVE_ON_EXIT: u32 = 30;
+pub const MAKE_IT_UNIX: u32 = 31;
+pub const PRESERVE: u32 = 32;
+pub const REBIND_DELETE: u32 = 33;
+pub const RAW_SEQUENCES: u32 = 34;
+pub const MODERN_BINDINGS: u32 = 35;
+pub const LET_THEM_ZAP: u32 = 36;
+pub const AFTER_ENDS: u32 = 37;
+pub const WORD_BOUNDS: u32 = 38;
+pub const AT_BLANKS: u32 = 39;
+pub const TRIM_BLANKS: u32 = 40;
+pub const BOOKSTYLE: u32 = 41;
+pub const NO_WRAP: u32 = 42;
+pub const JUMPY_SCROLLING: u32 = 43;
+pub const SOLO_SIDESCROLL: u32 = 44;
+pub const QUICK_BLANK: u32 = 45;
+pub const SHOW_CURSOR: u32 = 46;
+pub const BOLD_TEXT: u32 = 47;
+pub const EMPTY_LINE: u32 = 48;
+pub const INDICATOR: u32 = 49;
+pub const STATEFLAGS: u32 = 50;
+pub const MINIBAR: u32 = 51;
 
 // ---------------------------------------------------------------------------
 // Linked-list type aliases
@@ -1531,9 +1533,6 @@ pub struct KeyStruct {
     /// If this is a toggle, which flag it toggles.
     #[cfg(not(feature = "tiny"))]
     pub toggle: i32,
-    /// Sequence number of this toggle (keeps toggles in display order).
-    #[cfg(not(feature = "tiny"))]
-    pub ordinal: i32,
     /// The string of keycodes to which this shortcut expands (string binds).
     #[cfg(feature = "nanorc")]
     pub expansion: Option<String>,
@@ -1550,8 +1549,6 @@ impl Default for KeyStruct {
             func: None,
             #[cfg(not(feature = "tiny"))]
             toggle: 0,
-            #[cfg(not(feature = "tiny"))]
-            ordinal: 0,
             #[cfg(feature = "nanorc")]
             expansion: None,
             next: None,

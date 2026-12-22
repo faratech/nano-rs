@@ -597,7 +597,7 @@ pub fn die(msg: &str) -> ! {
     #[cfg(feature = "nanorc")]
     rcfile::display_rcfile_errors();
 
-    let _ = writeln!(std::io::stderr().lock(), "{}", msg);
+    let _ = writeln!(std::io::stderr().lock(), "{}", msg.trim_end_matches('\n'));
 
     process::exit(1);
 }
@@ -716,7 +716,7 @@ pub fn usage() {
         if !ISSET!(RESTRICTED) {
             print_opt(
                 "-F",
-                "--multibuffer",
+                "--newbuffer",
                 "Read a file into a new buffer by default",
             );
         }
@@ -876,7 +876,7 @@ pub fn usage() {
     print_opt(
         "-o <dir>",
         "--operatingdir=<dir>",
-        "Set operating directory",
+        "Stay within this directory",
     );
     print_opt("-p", "--preserve", "Preserve XON (^Q) and XOFF (^S) keys");
     #[cfg(not(feature = "tiny"))]
@@ -971,6 +971,8 @@ pub fn version() {
         print!(" --enable-browser");
         #[cfg(feature = "color")]
         print!(" --enable-color");
+        #[cfg(feature = "extra")]
+        print!(" --enable-extra");
         #[cfg(feature = "formatter")]
         print!(" --enable-formatter");
         #[cfg(feature = "help")]
@@ -1008,6 +1010,8 @@ pub fn version() {
         print!(" --disable-color");
         #[cfg(not(feature = "comment"))]
         print!(" --disable-comment");
+        #[cfg(not(feature = "extra"))]
+        print!(" --disable-extra");
         #[cfg(not(feature = "formatter"))]
         print!(" --disable-formatter");
         #[cfg(not(feature = "help"))]
@@ -2299,7 +2303,6 @@ pub fn process_a_keystroke() {
     use std::cell::RefCell;
     thread_local! {
         static PUDDLE: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(12));
-        static GIVE_A_HINT: RefCell<bool> = RefCell::new(true);
     }
 
     // Handle mouse click.
@@ -2418,36 +2421,6 @@ pub fn process_a_keystroke() {
         print_view_warning();
         return;
     }
-
-    // Give hint about help if at top of file.
-    GIVE_A_HINT.with(|hint| {
-        let give = *hint.borrow();
-        let meta = state().meta_key;
-        let at_top_empty = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .map(|of| {
-                    of.current_x == 0
-                        && of
-                            .current
-                            .as_ref()
-                            .and_then(|c| {
-                                of.filetop
-                                    .as_ref()
-                                    .map(|ft| c.borrow().lineno == ft.borrow().lineno)
-                            })
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false)
-        });
-        let nohelp = ISSET!(NO_HELP);
-        if input == b'\x08' as i32 && give && at_top_empty && !nohelp {
-            winio::statusbar("^W = Ctrl+W    M-W = Alt+W");
-            *hint.borrow_mut() = false;
-        } else if meta {
-            *hint.borrow_mut() = false;
-        }
-    });
 
     // Handle string-bind expansion (implant has a different signature; detect by expansion).
     #[cfg(feature = "nanorc")]
@@ -2598,7 +2571,7 @@ fn long_option_is_available(option: &str) -> bool {
         | "wordchars" | "zap" | "atblanks" | "emptyline" | "autoindent" | "jumpyscrolling"
         | "cutfromcursor" | "noread" | "indicator" | "unix" | "afterends" | "whitespacedisplay"
         | "colonparsing" | "stateflags" | "minibar" | "zero" => !cfg!(feature = "tiny"),
-        "multibuffer" => cfg!(feature = "multibuffer"),
+        "multibuffer" | "newbuffer" => cfg!(feature = "multibuffer"),
         "historylog" | "positionlog" => cfg!(feature = "histories"),
         "ignorercfiles" | "rcfile" => cfg!(feature = "nanorc"),
         "trimblanks" | "fill" => cfg!(any(feature = "wrapping", feature = "justify")),
@@ -2612,6 +2585,105 @@ fn long_option_is_available(option: &str) -> bool {
         "speller" => cfg!(feature = "speller"),
         "magic" => cfg!(feature = "libmagic"),
         _ => true,
+    }
+}
+
+/// All long options, and whether they take an argument.
+const LONG_OPTIONS: &[(&str, bool)] = &[
+    ("boldtext", false),
+    ("multibuffer", false), // Deprecated; remove in 2031.
+    ("newbuffer", false),
+    ("ignorercfiles", false),
+    ("rawsequences", false),
+    ("trimblanks", false),
+    ("quotestr", true),
+    ("restricted", false),
+    ("quickblank", false),
+    ("version", false),
+    ("syntax", true),
+    ("breaklonglines", false),
+    ("constantshow", false),
+    ("rebinddelete", false),
+    ("rcfile", true),
+    ("showcursor", false),
+    ("help", false),
+    ("linenumbers", false),
+    ("mouse", false),
+    ("operatingdir", true),
+    ("preserve", false),
+    ("fill", true),
+    ("speller", true),
+    ("saveonexit", false),
+    ("view", false),
+    ("nowrap", false),
+    ("nohelp", false),
+    ("listsyntaxes", false),
+    ("modernbindings", false),
+    ("smarthome", false),
+    ("backup", false),
+    ("backupdir", true),
+    ("tabstospaces", false),
+    ("locking", false),
+    ("historylog", false),
+    ("guidestripe", true),
+    ("nonewlines", false),
+    ("noconvert", false),
+    ("bookstyle", false),
+    ("positionlog", false),
+    ("softwrap", false),
+    ("tabsize", true),
+    ("wordbounds", false),
+    ("wordchars", true),
+    ("zap", false),
+    ("atblanks", false),
+    ("emptyline", false),
+    ("autoindent", false),
+    ("jumpyscrolling", false),
+    ("cutfromcursor", false),
+    ("noread", false),
+    ("indicator", false),
+    ("unix", false),
+    ("afterends", false),
+    ("whitespacedisplay", false),
+    ("colonparsing", false),
+    ("stateflags", false),
+    ("minibar", false),
+    ("zero", false),
+    ("solosidescroll", false),
+    ("magic", false),
+];
+
+/// The options for the installer, which change things on disk and are
+/// therefore not recognized when abbreviated.
+const INSTALLER_OPTIONS: &[&str] = &["install", "update", "check", "force"];
+
+/// Look up a long option the way getopt_long() does: any unambiguous
+/// abbreviation will do.  Return the full name and whether an argument is
+/// needed, or else what is wrong with the given name.
+fn find_long_option(given: &str) -> Result<(&'static str, bool), String> {
+    if let Some(name) = INSTALLER_OPTIONS.iter().find(|name| **name == given) {
+        return Ok((name, false));
+    }
+
+    let candidates: Vec<(&'static str, bool)> = LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|(name, _)| name.starts_with(given) && long_option_is_available(name))
+        .collect();
+
+    if let Some(exact) = candidates.iter().find(|(name, _)| *name == given) {
+        return Ok(*exact);
+    }
+    match candidates.as_slice() {
+        [] => Err(format!("unrecognized option '--{given}'")),
+        [only] => Ok(*only),
+        several => {
+            let names: Vec<String> = several.iter().map(|(n, _)| format!("'--{n}'")).collect();
+            Err(format!(
+                "option '--{given}' is ambiguous; possibilities: {}",
+                names.join(" ")
+            ))
+        }
     }
 }
 
@@ -2675,36 +2747,34 @@ impl ArgScan {
     }
 }
 
-fn reject_unavailable_option(argv0: &str, option: &str) -> ! {
-    eprintln!("Option '{option}' is not available in this build.");
+/// Report what is wrong with an option, in the words of getopt_long(), and exit.
+fn reject_option(argv0: &str, problem: &str) -> ! {
+    eprintln!("{argv0}: {problem}");
     eprintln!("Type '{argv0} -h' for a list of available options.");
     process::exit(1);
 }
 
 #[cfg(not(feature = "tiny"))]
-fn parse_colon_notation(filename: &str) -> Option<(String, isize, isize)> {
-    if std::fs::metadata(filename).is_ok() {
+/// When no file of the given name exists, but it does without the one or two
+/// numbers at its end, return the shorter name and those numbers.
+fn parse_colon_notation(filename: &str) -> Option<(String, Result<(isize, isize), ()>)> {
+    let exists = |name: &str| std::fs::metadata(crate::files::expand_leading_tilde(name)).is_ok();
+
+    if exists(filename) {
         return None;
     }
 
-    let last_colon = filename.rfind(':')?;
-    let last_number = &filename[last_colon + 1..];
-    if last_number.is_empty() || !last_number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-
-    let one_number_path = &filename[..last_colon];
-    if std::fs::metadata(one_number_path).is_ok() {
-        let (line, column) = parse_position_numbers(last_number).ok()?;
-        return Some((one_number_path.to_string(), line, column));
-    }
-
-    let previous_colon = one_number_path.rfind(':')?;
-    let two_number_path = &filename[..previous_colon];
-    let numbers = &filename[previous_colon + 1..];
-    if std::fs::metadata(two_number_path).is_ok() {
-        let (line, column) = parse_position_numbers(numbers).ok()?;
-        return Some((two_number_path.to_string(), line, column));
+    let mut name = filename;
+    for _ in 0..2 {
+        let (shorter, number) = name.rsplit_once(':')?;
+        if shorter.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if exists(shorter) {
+            let numbers = &filename[shorter.len() + 1..];
+            return Some((shorter.to_string(), parse_position_numbers(numbers)));
+        }
+        name = shorter;
     }
     None
 }
@@ -2735,6 +2805,11 @@ pub fn nano_main() {
     };
     if tail_char == 'r' {
         SET!(RESTRICTED);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        state_mut().on_a_vt = winio::stdout_is_a_vt();
     }
 
     // Set sensible default: NO_WRAP (like nano does before options).
@@ -2842,15 +2917,22 @@ pub fn nano_main() {
                 (arg[2..].to_string(), None)
             };
 
+            let (opt, takes_argument) = match find_long_option(&opt) {
+                Ok(found) => found,
+                Err(problem) => reject_option(&argv0, &problem),
+            };
+            if val.is_some() && !takes_argument {
+                reject_option(
+                    &argv0,
+                    &format!("option '--{opt}' doesn't allow an argument"),
+                );
+            }
+
             let next_val = |idx: &mut usize| -> String {
                 *idx += 1;
                 match args.get(*idx) {
                     None => {
-                        // C lets getopt_long reject this; silently continuing
-                        // with an empty value used to mask typos (#67).
-                        eprintln!("Option '--{opt}' requires an argument.");
-                        eprintln!("Type '{argv0} -h' for a list of available options.");
-                        process::exit(1);
+                        reject_option(&argv0, &format!("option '--{opt}' requires an argument"));
                     }
                     Some(value) => match value.to_str() {
                         Some(value) => value.to_string(),
@@ -2865,11 +2947,7 @@ pub fn nano_main() {
                 }
             };
 
-            if !long_option_is_available(&opt) {
-                reject_unavailable_option(&argv0, &format!("--{opt}"));
-            }
-
-            match opt.as_str() {
+            match opt {
                 "smarthome" => {
                     #[cfg(not(feature = "tiny"))]
                     SET!(SMART_HOME);
@@ -2892,9 +2970,9 @@ pub fn nano_main() {
                     #[cfg(not(feature = "tiny"))]
                     SET!(TABS_TO_SPACES);
                 }
-                "multibuffer" => {
+                "multibuffer" | "newbuffer" => {
                     #[cfg(feature = "multibuffer")]
-                    SET!(MULTIBUFFER);
+                    SET!(NEW_BUFFER);
                 }
                 "locking" => {
                     #[cfg(not(feature = "tiny"))]
@@ -3135,7 +3213,9 @@ pub fn nano_main() {
                         {
                             let _ = ();
                         }
-                        list_syntax_names();
+                        if state().syntaxes.is_some() {
+                            list_syntax_names();
+                        }
                         process::exit(0);
                     }
                 }
@@ -3172,7 +3252,7 @@ pub fn nano_main() {
                 "install" | "update" | "check" => {
                     // Deferred: run only after the whole command line has
                     // been validated (see the post-loop dispatch below).
-                    scan.note_option(&opt);
+                    scan.note_option(opt);
                 }
                 "force" => {
                     scan.note_option("force");
@@ -3180,10 +3260,7 @@ pub fn nano_main() {
                 "modernbindings" => {
                     SET!(MODERN_BINDINGS);
                 }
-                _other => {
-                    eprintln!("Type '{} -h' for a list of available options.", argv0);
-                    process::exit(1);
-                }
+                _other => reject_option(&argv0, &format!("unrecognized option '--{opt}'")),
             }
             idx += 1;
             continue;
@@ -3195,7 +3272,7 @@ pub fn nano_main() {
         while ci < chars.len() {
             let c = chars[ci];
             if !short_option_is_available(c) {
-                reject_unavailable_option(&argv0, &format!("-{c}"));
+                reject_option(&argv0, &format!("invalid option -- '{c}'"));
             }
             // Helper: get next argument (either rest of this arg or next argv).
             let next_arg = |ci: &mut usize,
@@ -3214,11 +3291,7 @@ pub fn nano_main() {
                     *idx += 1;
                     match args.get(*idx) {
                         None => {
-                            // C lets getopt reject this; silently continuing
-                            // with an empty value used to mask typos (#67).
-                            eprintln!("Option '-{c}' requires an argument.");
-                            eprintln!("Type '{argv0} -h' for a list of available options.");
-                            process::exit(1);
+                            reject_option(&argv0, &format!("option requires an argument -- '{c}'"));
                         }
                         Some(value) => match value.to_str() {
                             Some(value) => value.to_string(),
@@ -3259,7 +3332,7 @@ pub fn nano_main() {
                 }
                 'F' => {
                     #[cfg(feature = "multibuffer")]
-                    SET!(MULTIBUFFER);
+                    SET!(NEW_BUFFER);
                 }
                 'G' => {
                     #[cfg(not(feature = "tiny"))]
@@ -3496,7 +3569,9 @@ pub fn nano_main() {
                         if !ignore_rcfiles {
                             rcfile::do_rcfiles();
                         }
-                        list_syntax_names();
+                        if state().syntaxes.is_some() {
+                            list_syntax_names();
+                        }
                         process::exit(0);
                     }
                 }
@@ -3529,10 +3604,7 @@ pub fn nano_main() {
                 '/' => {
                     SET!(MODERN_BINDINGS);
                 }
-                _ => {
-                    eprintln!("Type '{} -h' for a list of available options.", argv0);
-                    process::exit(1);
-                }
+                _ => reject_option(&argv0, &format!("invalid option -- '{c}'")),
             }
             ci += 1;
         }
@@ -3572,6 +3644,11 @@ pub fn nano_main() {
 
     #[cfg(not(feature = "tiny"))]
     set_up_sigwinch_handler();
+
+    // Nano is a visual editor -- it needs a screen.
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        die(crate::tr!("Standard output is not a terminal\n"));
+    }
 
     // Ensure TERM is set.
     if std::env::var("TERM").is_err() {
@@ -3689,7 +3766,7 @@ pub fn nano_main() {
 
     // Bold instead of reverse video.
     if ISSET!(BOLD_TEXT) {
-        state_mut().hilite_attribute = 0x0020_0000 /* A_BOLD */;
+        state_mut().hilite_attribute = crate::global::A_BOLD;
     }
 
     // Restricted mode: disable backups and history files.
@@ -3774,11 +3851,7 @@ pub fn nano_main() {
 
         // Compile quoting regex.
         let quotestr = state().quotestr.clone().unwrap_or_default();
-        match regex::bytes::RegexBuilder::new(&quotestr)
-            .unicode(crate::chars::using_utf8())
-            .dot_matches_new_line(true)
-            .build()
-        {
+        match crate::posix_regex::compile(&quotestr, false) {
             Ok(re) => state_mut().quotereg = Some(re),
             Err(e) => {
                 die(&format!("Bad quoting regex \"{}\": {}", quotestr, e));
@@ -4078,10 +4151,12 @@ pub fn nano_main() {
             #[cfg(not(feature = "tiny"))]
             if ISSET!(COLON_PARSING) && givenline == 0 && givencol == 0 {
                 if let Some(name_str) = filename.to_str() {
-                    if let Some((parsed_filename, line, column)) = parse_colon_notation(name_str) {
-                        filename = std::path::PathBuf::from(parsed_filename);
-                        givenline = line;
-                        givencol = column;
+                    if let Some((shorter, position)) = parse_colon_notation(name_str) {
+                        filename = std::path::PathBuf::from(shorter);
+                        match position {
+                            Ok(position) => (givenline, givencol) = position,
+                            Err(()) => die(crate::tr!("Invalid number\n")),
+                        }
                     }
                 }
             }
@@ -4217,7 +4292,7 @@ pub fn nano_main() {
                 files::mention_name_and_linecount();
             }
             if ISSET!(VIEW_MODE) {
-                SET!(MULTIBUFFER);
+                SET!(NEW_BUFFER);
             }
         }
     }
@@ -4522,13 +4597,51 @@ mod cli_tests {
 
         assert_eq!(
             parse_colon_notation(&format!("{base}:2")),
-            Some((base.to_string(), 2, 0))
+            Some((base.to_string(), Ok((2, 0))))
         );
         assert_eq!(
             parse_colon_notation(&format!("{base}:2:4")),
-            Some((base.to_string(), 2, 4))
+            Some((base.to_string(), Ok((2, 4))))
+        );
+        assert_eq!(
+            parse_colon_notation(&format!("{base}:99999999999999999999")),
+            Some((base.to_string(), Err(())))
         );
         assert_eq!(parse_colon_notation(&format!("{base}:bad")), None);
+    }
+
+    #[test]
+    fn long_options_may_be_abbreviated_when_that_is_unambiguous() {
+        assert_eq!(find_long_option("he"), Ok(("help", false)));
+        assert_eq!(
+            find_long_option("resa"),
+            Err("unrecognized option '--resa'".into())
+        );
+        assert_eq!(
+            find_long_option("re"),
+            Err(
+                "option '--re' is ambiguous; possibilities: '--restricted' '--rebinddelete'".into()
+            )
+        );
+        #[cfg(not(feature = "tiny"))]
+        assert_eq!(find_long_option("zero"), Ok(("zero", false)));
+        #[cfg(not(feature = "tiny"))]
+        assert_eq!(find_long_option("backup"), Ok(("backup", false)));
+        // Options that change things on disk have to be given in full.
+        assert_eq!(find_long_option("update"), Ok(("update", false)));
+        assert!(find_long_option("upd").is_err());
+    }
+
+    #[test]
+    fn every_long_option_is_handled() {
+        let source = include_str!("nano.rs");
+        for (name, _) in LONG_OPTIONS {
+            assert!(
+                source.contains(&format!("\"{name}\" => {{"))
+                    || source.contains(&format!("\"{name}\" | ")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -4459,7 +4459,7 @@ fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
 /* C: void spell_check(const char *tempfile_name) */
 #[cfg(feature = "speller")]
 pub fn spell_check(tempfile_name: &str) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     if cfg!(not(unix)) {
         statusline(
@@ -4629,8 +4629,6 @@ pub fn do_spell() {
 /* C: void do_linter(void) */
 #[cfg(feature = "linter")]
 pub fn do_linter() {
-    use std::process::{Command, Stdio};
-
     state_mut().ran_a_tool = true;
 
     if in_restricted_mode() {
@@ -4697,56 +4695,52 @@ pub fn do_linter() {
     statusbar(tr!("Invoking linter..."));
 
     let args = construct_argument_list(&linter_cmd, &filename);
-    let output = match Command::new(&args[0])
-        .args(&args[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            statusline(MessageType::Alert, &format!(tr!("Could not fork: {}"), e));
+    let (mut reader, mut child) = match spawn_with_joined_output(&args) {
+        Ok(pair) => pair,
+        Err(_) => {
+            statusline(
+                MessageType::Alert,
+                &format!(tr!("Error invoking '{}'"), linter_cmd),
+            );
             return;
         }
     };
 
-    let exit_code = output.status.code();
-    let combined = {
-        let mut s = output.stdout.clone();
-        s.extend_from_slice(&output.stderr);
-        String::from_utf8_lossy(&s).to_string()
-    };
+    let mut lintings = Vec::new();
+    let read_result = std::io::Read::read_to_end(&mut reader, &mut lintings);
+    drop(reader);
+    let exit_code = child.wait().ok().and_then(|status| status.code());
 
-    // A linter killed by a signal has no exit code; C's treat() treats that
-    // as an invocation error instead of parsing whatever partial output it
-    // left behind.
-    if exit_code.is_none() || exit_code > Some(2) {
+    // A linter that was killed by a signal has no exit code.
+    if exit_code.is_none_or(|code| code > 2) {
         statusline(
             MessageType::Alert,
-            &format!(tr!("Error invoking '{}'"), args[0]),
+            &format!(tr!("Error invoking '{}'"), linter_cmd),
+        );
+        return;
+    } else if let Err(e) = read_result {
+        statusline(
+            MessageType::Alert,
+            &format!(tr!("Error reading pipe: {}"), e),
         );
         return;
     }
 
-    // Parse linter output: "filename:line:col: message" or "filename:line:col,col: message".
-    let mut lints: Vec<LintEntry> = Vec::new();
-    for line in combined.lines() {
-        if let Some(entry) = parse_lint_line(line) {
-            lints.push(entry);
-        }
-    }
+    let mut lints: Vec<LintEntry> = String::from_utf8_lossy(&lintings)
+        .split(['\r', '\n'])
+        .filter_map(parse_lint_line)
+        .collect();
 
     if lints.is_empty() {
         statusline(
             MessageType::Remark,
-            &format!(tr!("Got 0 parsable lines from command: {}"), linter_cmd),
+            &format!(tr!("Zero messages from '{}'"), linter_cmd),
         );
         return;
     }
 
     let helpless = ISSET!(NO_HELP);
-    let editwinrows = state().editwinrows;
-    if helpless && editwinrows > 5 {
+    if helpless && crate::winio::screen_rows() > 5 {
         UNSET!(NO_HELP);
         window_init();
     }
@@ -4763,44 +4757,25 @@ pub fn do_linter() {
             break;
         }
 
-        // When the message is for a different file, switch to (or open)
-        // that file's buffer first (C: the openfile->next walk in do_linter).
-        #[cfg(feature = "multibuffer")]
         if last_shown != Some(cur_idx) {
-            let entry_filename = lints[cur_idx].filename.clone();
-            let current_name = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|f| f.filename.clone())
-                    .unwrap_or_default()
-            });
-            if !entry_filename.is_empty() && entry_filename != current_name {
-                if !crate::files::rotate_to_buffer_named(&entry_filename) {
-                    let choice = ask_user(
-                        false,
-                        &format!(
-                            tr!("This message is for unopened file {}, open it in a new buffer?"),
-                            entry_filename
-                        ),
-                    );
-                    state_mut().currmenu = MLINTER;
-                    if choice == CANCEL {
-                        statusbar(tr!("Cancelled"));
+            match go_to_buffer_for(&lints[cur_idx].filename) {
+                LintTarget::Ready => {}
+                LintTarget::Cancelled => {
+                    statusbar(tr!("Cancelled"));
+                    break;
+                }
+                LintTarget::Unwanted => {
+                    // Discard the messages for an unwanted file.
+                    let unwanted = lints[cur_idx].filename.clone();
+                    let mut rest = lints.split_off(cur_idx);
+                    rest.retain(|lint| lint.filename != unwanted);
+                    let nothing_is_left = rest.is_empty();
+                    lints.append(&mut rest);
+                    if nothing_is_left {
+                        statusline(MessageType::Remark, tr!("No messages for this file"));
                         break;
-                    } else if choice == YES {
-                        crate::files::open_buffer_impl(&entry_filename, true);
-                    } else {
-                        // C: drop ALL messages for the declined file (not just the
-                        // consecutive run), then resume at the first remaining one.
-                        lints.retain(|l| l.filename != entry_filename);
-                        if lints.is_empty() {
-                            statusline(MessageType::Remark, tr!("No messages for this file"));
-                            break;
-                        }
-                        cur_idx = 0;
-                        last_shown = None;
-                        continue;
                     }
+                    continue;
                 }
             }
         }
@@ -4903,14 +4878,76 @@ pub fn do_linter() {
     if helpless {
         SET!(NO_HELP);
         window_init();
-        state_mut().refresh_needed = true;
+        with_state_mut(|s| {
+            s.lastmessage = MessageType::Vacuum;
+            s.refresh_needed = true;
+        });
     }
 
-    with_state_mut(|s| {
-        s.lastmessage = MessageType::Vacuum;
-        s.currmenu = MMOST;
-    });
+    state_mut().currmenu = MMOST;
     titlebar(None);
+}
+
+/// Start the given command, with its standard output and standard error going
+/// into a single pipe, so that their lines stay in order.
+#[cfg(feature = "linter")]
+fn spawn_with_joined_output(
+    args: &[String],
+) -> std::io::Result<(std::io::PipeReader, std::process::Child)> {
+    let (reader, writer) = std::io::pipe()?;
+    let child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    Ok((reader, child))
+}
+
+/// Whether the file that a linter message is about is now in the current buffer.
+#[cfg(feature = "linter")]
+enum LintTarget {
+    Ready,
+    #[cfg_attr(not(feature = "multibuffer"), allow(dead_code))]
+    Cancelled,
+    Unwanted,
+}
+
+/// Make the buffer with the given file the current one.  When there is no such
+/// buffer, ask whether to open the file.
+#[cfg(feature = "linter")]
+fn go_to_buffer_for(filename: &str) -> LintTarget {
+    let wanted = crate::files::get_full_path_buf(std::path::Path::new(filename));
+    let current = with_state(|s| s.openfile.as_ref().and_then(|f| f.fullname.clone()));
+
+    let wanted = match (wanted, current) {
+        (Some(wanted), Some(current)) if wanted != current => wanted,
+        _ => return LintTarget::Ready,
+    };
+
+    #[cfg(feature = "multibuffer")]
+    {
+        if crate::files::rotate_to_buffer_named(&wanted) {
+            return LintTarget::Ready;
+        }
+
+        let choice = ask_user(
+            YESORNO,
+            &format!(tr!("Message for '{}'. Open this file? "), filename),
+        );
+        state_mut().currmenu = MLINTER;
+        if choice == CANCEL {
+            return LintTarget::Cancelled;
+        } else if choice == YES {
+            crate::files::open_buffer_impl(filename, true);
+            crate::files::prepare_for_display();
+            return LintTarget::Ready;
+        }
+    }
+    #[cfg(not(feature = "multibuffer"))]
+    let _ = wanted;
+
+    LintTarget::Unwanted
 }
 
 /// One parsed lint diagnostic.
@@ -4922,33 +4959,43 @@ struct LintEntry {
     msg: String,
 }
 
-/// Parse one line of linter output in the format "filename:line:col: message".
+/// Parse one line of linter output in the format "filename:line:column: message",
+/// where ":column" may be absent or be ",column" instead.
 #[cfg(feature = "linter")]
 fn parse_lint_line(line: &str) -> Option<LintEntry> {
-    let (location, msg) = line.split_once(": ")?;
-
-    fn split_number(text: &str) -> Option<(&str, isize)> {
-        let separator = text.rfind(':')?;
-        let number = text[separator + 1..].split(',').next()?.parse().ok()?;
-        Some((&text[..separator], number))
+    fn leading_number(text: &str) -> isize {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        text[..digits].parse().unwrap_or(0)
     }
 
-    let (before_last, last_number) = split_number(location)?;
-    let (filename, lineno, colno) = match split_number(before_last) {
-        Some((filename, line_number)) => (filename, line_number, last_number),
-        None => (before_last, last_number, 1),
-    };
-    if lineno <= 0 {
-        return None;
+    fn parse_location(location: &str) -> Option<(&str, isize, isize)> {
+        let (before, last) = location.trim_end_matches(':').rsplit_once(':')?;
+        if last.contains(' ') {
+            return None;
+        }
+        if let Some((filename, middle)) = before.rsplit_once(':') {
+            if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((filename, leading_number(middle), leading_number(last)));
+            }
+        }
+        let column = last.split_once(',').map_or(1, |(_, c)| leading_number(c));
+        Some((before, leading_number(last), column))
     }
-    let colno = if colno <= 0 { 1 } else { colno };
 
-    Some(LintEntry {
-        filename: filename.to_string(),
-        lineno,
-        colno,
-        msg: msg.to_string(),
-    })
+    // Normally a colon separates the location from the message, but a blank
+    // will do.
+    [line.split_once(": "), line.split_once(' ')]
+        .into_iter()
+        .flatten()
+        .find_map(|(location, msg)| {
+            let (filename, lineno, colno) = parse_location(location)?;
+            (lineno > 0 && !filename.is_empty()).then(|| LintEntry {
+                filename: filename.to_string(),
+                lineno,
+                colno: colno.max(1),
+                msg: msg.to_string(),
+            })
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -5468,6 +5515,23 @@ mod tests {
         assert_eq!(unc.filename, r"\\server\share\main.rs");
         assert_eq!((unc.lineno, unc.colno), (4, 1));
         assert_eq!(unc.msg, "warning");
+    }
+
+    #[cfg(feature = "linter")]
+    #[test]
+    fn lint_parser_accepts_the_forms_that_nano_does() {
+        let parse = |line| parse_lint_line(line).map(|l| (l.filename, l.lineno, l.colno, l.msg));
+        let some = |name: &str, line, column, text: &str| {
+            Some((name.to_string(), line, column, text.to_string()))
+        };
+
+        assert_eq!(parse("a.py:3,9: comma"), some("a.py", 3, 9, "comma"));
+        assert_eq!(parse("a.py:3:9 no colon"), some("a.py", 3, 9, "no colon"));
+        assert_eq!(parse("a.sh:7:0: zero"), some("a.sh", 7, 1, "zero"));
+        assert_eq!(parse("a.sh:7 see: this"), some("a.sh", 7, 1, "see: this"));
+        assert_eq!(parse("a.sh:0:1: line zero"), None);
+        assert_eq!(parse("make: *** [all] Error 1"), None);
+        assert_eq!(parse(""), None);
     }
 
     fn buffer_with_line(data: &str, current_x: usize) -> (Box<OpenFileStruct>, LinePtr) {

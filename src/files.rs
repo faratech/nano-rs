@@ -13,7 +13,9 @@ use crate::global::{state, state_mut, with_state, with_state_mut};
 use crate::{ISSET, SET, TOGGLE, UNSET};
 #[cfg(feature = "operatingdir")]
 use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 #[cfg(not(feature = "tiny"))]
 use std::io::{Seek, SeekFrom};
@@ -762,6 +764,10 @@ fn printable_path(path: &Path) -> String {
 /// UI text with `printable_path()`.
 pub fn expand_leading_tilde_path(path: &Path) -> PathBuf {
     use std::path::Component;
+
+    if path == Path::new("~") {
+        return path.to_path_buf();
+    }
 
     let mut components = path.components();
     let first = match components.next() {
@@ -1926,7 +1932,7 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
             if info.is_dir {
                 statusline(
                     MessageType::Alert,
-                    &format!("\"{}\" is a directory", realname_str),
+                    &format!("'{}' is a directory", realname_str),
                 );
                 return false;
             }
@@ -1934,16 +1940,13 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
             if info.is_special {
                 statusline(
                     MessageType::Alert,
-                    &format!("\"{}\" is a device file", realname_str),
+                    &format!("'{}' is a device file", realname_str),
                 );
                 return false;
             }
             #[cfg(feature = "tiny")]
             if info.is_fifo {
-                statusline(
-                    MessageType::Alert,
-                    &format!("\"{}\" is a FIFO", realname_str),
-                );
+                statusline(MessageType::Alert, &format!("'{}' is a FIFO", realname_str));
                 return false;
             }
             #[cfg(all(not(feature = "tiny"), unix))]
@@ -1952,10 +1955,16 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
                 if new_one && (info.mode & 0o222) == 0 && euid == ROOT_UID {
                     statusline(
                         MessageType::Alert,
-                        &format!("{} is meant to be read-only", realname_str),
+                        &format!("'{}' is meant to be read-only", realname_str),
                     );
                 }
             }
+        } else if realname_str.ends_with(std::path::is_separator) {
+            statusline(
+                MessageType::Alert,
+                &format!("'{}' is an invalid filename", realname_str),
+            );
+            return false;
         }
     }
 
@@ -2142,7 +2151,7 @@ pub fn prepare_for_display() {
 }
 
 // ---------------------------------------------------------------------------
-// MULTIBUFFER functions
+// NEW_BUFFER functions
 // ---------------------------------------------------------------------------
 
 /* C: void mention_name_and_linecount(void)
@@ -2181,22 +2190,17 @@ pub fn mention_name_and_linecount() {
                 .map(|of| of.fmt)
                 .unwrap_or(FormatType::Unspecified)
         });
-        if fmt == FormatType::DosFile || fmt == FormatType::MacFile {
+        if fmt == FormatType::DosFile {
             let name = if filename.is_empty() {
                 "New Buffer"
             } else {
                 // C shows only the last path component here.
                 crate::utils::tail(&filename)
             };
-            let format_name = if fmt == FormatType::DosFile {
-                "DOS"
-            } else {
-                "Mac"
-            };
             let msg = if count == 1 {
-                format!("{} -- {} line ({})", name, count, format_name)
+                format!("{} -- {} line (DOS)", name, count)
             } else {
-                format!("{} -- {} lines ({})", name, count, format_name)
+                format!("{} -- {} lines (DOS)", name, count)
             };
             statusline(MessageType::Hush, &msg);
             return;
@@ -2290,17 +2294,17 @@ pub fn switch_to_next_buffer() {
 }
 
 /// Rotate the buffer ring (without redecorating) until the buffer with the
-/// given filename is current.  Returns false (with the original buffer
+/// given absolute name is current.  Returns false (with the original buffer
 /// restored as current) when no open buffer has that name.
 /// C equivalent: the openfile->next walk in do_linter.
 #[cfg(feature = "multibuffer")]
-pub fn rotate_to_buffer_named(name: &str) -> bool {
+pub fn rotate_to_buffer_named(fullname: &Path) -> bool {
     let total = with_state(|s| s.buffer_ring.len() + usize::from(s.openfile.is_some()));
     for _ in 0..total {
         let matches = with_state(|s| {
             s.openfile
                 .as_ref()
-                .map(|f| f.filename == name)
+                .map(|f| f.fullname.as_deref() == Some(fullname))
                 .unwrap_or(false)
         });
         if matches {
@@ -2347,10 +2351,8 @@ pub fn encode_data(buf: &[u8]) -> LineData {
 
 /// Detect the file's format from its first line separator, as GNU nano does:
 /// a CR directly before the first LF is DOS, and a bare LF is Unix.  A stray
-/// CR anywhere else is ordinary line data and never selects Mac format on
-/// load (Mac line endings are only produced by the explicit M-M write-out
-/// toggle).  With conversion disabled, only LF is structural and CR remains
-/// document data.
+/// CR anywhere else is ordinary line data.  With conversion disabled, only LF
+/// is structural and CR remains document data.
 fn detect_format(content: &[u8], convert: bool) -> FormatType {
     if !convert {
         return FormatType::NixFile;
@@ -2412,7 +2414,6 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
 fn separator_for_format(format: FormatType) -> &'static [u8] {
     match format {
         FormatType::DosFile => b"\r\n",
-        FormatType::MacFile => b"\r",
         _ => b"\n",
     }
 }
@@ -2600,14 +2601,7 @@ pub fn read_file_impl<R: Read>(
             // No blurb for new buffers with --zero or --mini
         } else {
             #[cfg(not(feature = "tiny"))]
-            if format == FormatType::MacFile {
-                let msg = if num_lines == 1 {
-                    format!("Read {} line (converted from Mac format)", num_lines)
-                } else {
-                    format!("Read {} lines (converted from Mac format)", num_lines)
-                };
-                statusline(MessageType::Remark, &msg);
-            } else if format == FormatType::DosFile {
+            if format == FormatType::DosFile {
                 let msg = if num_lines == 1 {
                     format!("Read {} line (converted from DOS format)", num_lines)
                 } else {
@@ -2710,7 +2704,7 @@ pub fn open_file_impl(filename: &Path, new_one: bool, out_file: &mut Option<File
             } else if err_kind == io::ErrorKind::NotFound {
                 statusline(
                     MessageType::Alert,
-                    &format!("File \"{}\" not found", printable_path(filename)),
+                    &format!("File '{}' not found", printable_path(filename)),
                 );
                 -1
             } else if err_kind == io::ErrorKind::Interrupted {
@@ -3044,7 +3038,7 @@ fn command_input_snapshot() -> Vec<u8> {
     // instead -- its marked region, or its whole text when unmarked
     // (C files.c:1045-1053).
     #[cfg(feature = "multibuffer")]
-    let from_prev = ISSET!(MULTIBUFFER);
+    let from_prev = ISSET!(NEW_BUFFER);
     #[cfg(not(feature = "multibuffer"))]
     let from_prev = false;
 
@@ -3489,7 +3483,6 @@ pub fn execute_command(command: &str) {
                         crate::search::goto_line_posx(lineno, 0);
                     }
                     update_undo(UndoType::CoupleEnd);
-                    statusline(MessageType::Remark, "Buffer has been filtered");
                 } else {
                     statusline(MessageType::Alert, "Could not apply filter output");
                 }
@@ -3528,7 +3521,7 @@ pub fn insert_a_file_or(execute: bool) {
     let mut given = String::new();
 
     #[cfg(feature = "multibuffer")]
-    let was_multibuffer = ISSET!(MULTIBUFFER);
+    let was_multibuffer = ISSET!(NEW_BUFFER);
 
     state_mut().as_an_at = false;
     state_mut().ran_a_tool = false;
@@ -3549,7 +3542,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(not(feature = "tiny"))]
         if execute {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 msg = "Command to execute in new buffer";
             } else {
                 msg = "Command to execute";
@@ -3560,7 +3553,7 @@ pub fn insert_a_file_or(execute: bool) {
             }
         } else {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 #[cfg(not(feature = "tiny"))]
                 if ISSET!(NO_CONVERT) {
                     msg = "File to read unconverted into new buffer [from %s]";
@@ -3630,7 +3623,7 @@ pub fn insert_a_file_or(execute: bool) {
         );
 
         let ran = state().ran_a_tool;
-        let multibuf = ISSET!(MULTIBUFFER);
+        let multibuf = ISSET!(NEW_BUFFER);
 
         if response == -1 || (response == -2 && !multibuf) {
             statusbar("Cancelled");
@@ -3659,7 +3652,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(feature = "multibuffer")]
         if function == Some(crate::global::flip_newbuffer as FuncPtr) {
             if !ISSET!(VIEW_MODE) {
-                TOGGLE!(MULTIBUFFER);
+                TOGGLE!(NEW_BUFFER);
             } else {
                 beep();
             }
@@ -3697,7 +3690,7 @@ pub fn insert_a_file_or(execute: bool) {
         }
 
         // If we don't have a file yet, go back to the prompt.
-        let multibuf2 = ISSET!(MULTIBUFFER);
+        let multibuf2 = ISSET!(NEW_BUFFER);
         if response != 0 && (!multibuf2 || response != -2) {
             continue;
         }
@@ -3707,7 +3700,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(not(feature = "tiny"))]
         if execute {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 open_buffer_impl("", true);
             }
 
@@ -3722,7 +3715,7 @@ pub fn insert_a_file_or(execute: bool) {
             }
 
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 with_state_mut(|s| {
                     if let Some(ref mut of) = s.openfile {
                         let filetop = of.filetop.clone();
@@ -3734,11 +3727,11 @@ pub fn insert_a_file_or(execute: bool) {
                 set_modified();
             }
         } else {
-            open_buffer_impl(&final_answer, ISSET!(MULTIBUFFER));
+            open_buffer_impl(&final_answer, ISSET!(NEW_BUFFER));
         }
 
         #[cfg(feature = "multibuffer")]
-        if ISSET!(MULTIBUFFER) {
+        if ISSET!(NEW_BUFFER) {
             #[cfg(feature = "histories")]
             if ISSET!(POSITIONLOG) {
                 #[cfg(not(feature = "tiny"))]
@@ -3769,9 +3762,9 @@ pub fn insert_a_file_or(execute: bool) {
 
     #[cfg(feature = "multibuffer")]
     if was_multibuffer {
-        SET!(MULTIBUFFER);
+        SET!(NEW_BUFFER);
     } else {
-        UNSET!(MULTIBUFFER);
+        UNSET!(NEW_BUFFER);
     }
 }
 
@@ -5338,7 +5331,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
     #[cfg(feature = "extra")]
     let mut did_credits = false;
     #[cfg(not(feature = "tiny"))]
-    let mut checked: Option<CheckedTarget> = None;
+    let mut checked: Option<CheckedTarget>;
 
     loop {
         let response: i32;
@@ -5354,7 +5347,6 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
             });
             match fmt {
                 FormatType::DosFile => " [DOS Format]",
-                FormatType::MacFile => " [Mac Format]",
                 _ => "",
             }
         };
@@ -5460,18 +5452,6 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                             FormatType::NixFile
                         } else {
                             FormatType::DosFile
-                        };
-                    }
-                });
-                continue;
-            }
-            if function == Some(crate::global::mac_format as FuncPtr) {
-                with_state_mut(|s| {
-                    if let Some(ref mut of) = s.openfile {
-                        of.fmt = if of.fmt == FormatType::MacFile {
-                            FormatType::NixFile
-                        } else {
-                            FormatType::MacFile
                         };
                     }
                 });
@@ -5603,10 +5583,10 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                 }
 
                 if name_exists {
-                    let question = "File \"%s\" exists; OVERWRITE? ";
+                    let question = "File '%s' exists; OVERWRITE? ";
                     let room = COLS() as isize - breadth(question) as isize + 1;
                     let name = crop_to_fit(&answer2, room);
-                    let message = format!("File \"{}\" exists; OVERWRITE? ", name);
+                    let message = format!("File '{}' exists; OVERWRITE? ", name);
                     choice = ask_user(YESORNO, &message);
                     if choice != YES {
                         continue;
@@ -5709,7 +5689,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
         }
     }
 
-    write_file(&target, None, NORMAL, method, ANNOTATE) as i32
+    write_file(&target, None, NORMAL, method, !exiting) as i32
 }
 
 /// The path a save to `answer` writes: the buffer's own authoritative path
@@ -6242,9 +6222,6 @@ mod tests {
             ),
             format_index in 0u8..2,
         ) {
-            // Loading never auto-selects Mac format any more (a stray CR is
-            // data), so the decode round-trip covers Unix and DOS endings;
-            // Mac separators stay covered by separators_match_each_retained_format.
             let format = match format_index {
                 0 => FormatType::NixFile,
                 _ => FormatType::DosFile,
@@ -6275,8 +6252,7 @@ mod tests {
     #[test]
     fn first_separator_normalizes_mixed_line_endings_like_gnu() {
         let cases: &[(&[u8], &[u8], FormatType)] = &[
-            // A stray CR before the first LF is data, not a Mac marker; the file loads
-            // unchanged instead of being rewritten with CR endings.
+            // A stray CR before the first LF is data.
             (b"a\rb\nc", b"a\rb\nc", FormatType::NixFile),
             (b"a\nb\rc", b"a\nb\rc", FormatType::NixFile),
             (b"a\r\nb\nc", b"a\r\nb\r\nc", FormatType::DosFile),
@@ -6318,7 +6294,7 @@ mod tests {
     fn stray_cr_stays_data_and_file_round_trips_byte_identically() {
         use crate::definitions::FormatType;
 
-        // Issue #56: a lone CR must not flip the whole file to Mac format
+        // Issue #56: a lone CR must not turn the file into one with CR line endings
         // (which split at every CR/LF and rewrote all endings on save).
         let input: &[u8] = b"one\rtwo\nthree\n";
         let (lines, format, count) = decode_file_data(input, true);
@@ -6355,7 +6331,6 @@ mod tests {
 
         assert_eq!(separator_for_format(FormatType::NixFile), b"\n");
         assert_eq!(separator_for_format(FormatType::DosFile), b"\r\n");
-        assert_eq!(separator_for_format(FormatType::MacFile), b"\r");
         assert_eq!(separator_for_format(FormatType::Unspecified), b"\n");
     }
 
@@ -7315,11 +7290,11 @@ mod tests {
         use super::{command_input_snapshot, make_new_buffer};
         use crate::global::with_state_mut;
 
-        // Issue #58: under MULTIBUFFER the current buffer is the blank
+        // Issue #58: under NEW_BUFFER the current buffer is the blank
         // output target; the piped input must come from openfile->prev.
         let nodes = install_test_buffer(&["original", ""]);
         make_new_buffer();
-        crate::SET!(crate::definitions::MULTIBUFFER);
+        crate::SET!(crate::definitions::NEW_BUFFER);
 
         // Unmarked predecessor: its whole text is piped.
         assert_eq!(command_input_snapshot(), b"original\n");
@@ -7335,7 +7310,7 @@ mod tests {
         // "original"[2..] is "iginal".
         assert_eq!(command_input_snapshot(), b"iginal\n");
 
-        crate::UNSET!(crate::definitions::MULTIBUFFER);
+        crate::UNSET!(crate::definitions::NEW_BUFFER);
         with_state_mut(|s| {
             s.buffer_ring.pop_back();
         });

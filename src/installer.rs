@@ -656,7 +656,7 @@ fn command_output_with_timeout(
 /// Parse nano-rs's own release version from its `--version` output.
 ///
 /// The output has two version lines:
-///   ` GNU nano, version 9.0.0`            (the upstream nano this port mirrors)
+///   ` GNU nano, version 9.4`              (the upstream nano this port mirrors)
 ///   ` nano-rs 0.0.1 (Rust port) — <url>`  (the nano-rs release version)
 /// The self-updater tracks the nano-rs version (it matches the release tags),
 /// so we extract the token following "nano-rs". Returns None if not present.
@@ -1518,7 +1518,7 @@ mod tests {
     fn installed_version_probe_keys_on_nano_rs_token() {
         // The titlebar may brand itself however it likes, but --version's
         // second line is the updater's contract: "nano-rs X.Y.Z".
-        let real = " GNU nano, version 9.0.0\n nano-rs 0.0.15 (Rust port) \u{2014} https://github.com/faratech/nano-rs\n";
+        let real = " GNU nano, version 9.4\n nano-rs 0.0.15 (Rust port) \u{2014} https://github.com/faratech/nano-rs\n";
         assert_eq!(
             super::parse_installed_version(real),
             Some("0.0.15".to_string())

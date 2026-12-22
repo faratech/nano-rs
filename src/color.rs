@@ -15,7 +15,7 @@ use crate::global::{A_REVERSE, state, state_mut, with_state, with_state_mut};
 
 // ncurses attribute constants (matching winio.rs conventions)
 pub const A_NORMAL: i32 = 0;
-pub const A_BOLD: i32 = 0x0200_0000;
+pub use crate::global::A_BOLD;
 pub const A_ITALIC: i32 = 0x0008_0000;
 
 // ncurses COLOR_* constants (matching ncurses values)
@@ -234,19 +234,19 @@ pub fn find_and_prime_applicable_syntax() {
 
     // If no syntax-override, try matching by filename extension.
     if found.is_null() && !inhelp {
-        // Get the full path of the current file.
-        let filename = with_state(|s| {
+        let thename = with_state(|s| {
             s.openfile
                 .as_ref()
-                .map(|f| f.filename.clone())
+                .map(|f| match &f.fullname {
+                    Some(fullname) => fullname.as_os_str().as_encoded_bytes().to_vec(),
+                    None => f.filename.clone().into_bytes(),
+                })
                 .unwrap_or_default()
         });
-        let fullname = crate::files::get_full_path(&filename).unwrap_or_else(|| filename.clone());
 
         let mut sntx = syntaxes_ptr;
         while !sntx.is_null() {
-            let matches =
-                unsafe { found_in_list((*sntx).extensions.as_deref(), fullname.as_bytes()) };
+            let matches = unsafe { found_in_list((*sntx).extensions.as_deref(), &thename) };
             if matches {
                 found = sntx;
                 break;
@@ -293,17 +293,26 @@ pub fn find_and_prime_applicable_syntax() {
     if found.is_null() && !inhelp {
         let use_magic = state().flag_isset(USE_MAGIC);
         if use_magic {
-            let filename = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|f| f.filename.clone())
-                    .unwrap_or_default()
-            });
-            if !filename.is_empty() {
-                let description = magic::Cookie::open(Default::default())
-                    .ok()
-                    .and_then(|cookie| cookie.load(&Default::default()).ok())
-                    .and_then(|cookie| cookie.file(&filename).ok());
+            let path = with_state(|s| s.openfile.as_ref().and_then(|f| f.fullname.clone()));
+            if let Some(path) = path.filter(|path| path.exists()) {
+                let description = match magic::Cookie::open(Default::default())
+                    .map_err(|e| e.to_string())
+                    .and_then(|cookie| cookie.load(&Default::default()).map_err(|e| e.to_string()))
+                {
+                    Ok(cookie) => match cookie.file(&path) {
+                        Ok(description) => Some(description),
+                        Err(e) => {
+                            let name = path.display();
+                            let msg = format!("magic_file({name}) failed: {e}");
+                            statusline(MessageType::Alert, &msg);
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        statusline(MessageType::Alert, &format!("magic_load() failed: {e}"));
+                        None
+                    }
+                };
                 if let Some(magicstring) = description {
                     let mut sntx = syntaxes_ptr;
                     while !sntx.is_null() {

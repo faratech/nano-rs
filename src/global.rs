@@ -62,6 +62,8 @@ pub fn key_f(n: i32) -> i32 {
 
 /// Curses attribute A_REVERSE (for hilite_attribute default).
 pub const A_REVERSE: i32 = 0x0004_0000;
+/// Curses attribute A_BOLD.
+pub const A_BOLD: i32 = 0x0200_0000;
 
 // ---------------------------------------------------------------------------
 // Flags macros ported from definitions.h (operate on AppState.flags)
@@ -456,10 +458,12 @@ pub struct AppState {
     pub allfuncs: Vec<FuncStruct>,
     /// Index into allfuncs of the Exit/Close item.
     pub exitfunc: Option<usize>,
-    /// Internal counter for add_to_sclist toggles.
-    pub tailsc_toggle_counter: i32,
-    /// The toggle value from the last-added sclist entry (for ordinal tracking).
-    pub tailsc_last_toggle: i32,
+    /// The number of bindings at the tail of sclist that the classic and the
+    /// modern set have in common.
+    pub common_bindings: usize,
+    /// The classic bindings, while the modern ones replace them.
+    #[cfg(feature = "nanorc")]
+    pub classic_bindings: Vec<KeyStruct>,
 
     // --- Search/replace/execute history ---
     /// The current item in the list of strings that were searched for.
@@ -753,8 +757,9 @@ impl AppState {
             sclist: Vec::new(),
             allfuncs: Vec::new(),
             exitfunc: None,
-            tailsc_toggle_counter: 0,
-            tailsc_last_toggle: 0,
+            common_bindings: 0,
+            #[cfg(feature = "nanorc")]
+            classic_bindings: Vec::new(),
 
             search_history: None,
             replace_history: None,
@@ -1320,10 +1325,6 @@ void_marker!(
 );
 void_marker!(
     #[cfg(not(feature = "tiny"))]
-    mac_format
-);
-void_marker!(
-    #[cfg(not(feature = "tiny"))]
     append_it
 );
 void_marker!(
@@ -1795,13 +1796,7 @@ pub fn keycode_from_string(keystring: &str) -> i32 {
 /* C: void add_to_sclist(int menus, const char *scstring, const int keycode,
 void (*function)(void), int toggle) */
 #[cfg_attr(feature = "tiny", allow(unused_variables))]
-pub fn add_to_sclist(
-    menus: u32,
-    scstring: &'static str,
-    keycode: i32,
-    function: FuncPtr,
-    toggle: i32,
-) {
+pub fn add_to_sclist(menus: u32, scstring: &'static str, keycode: i32, function: FuncPtr) {
     // This may note in STATE that some binding uses Shift+Meta.
     let resolved_keycode = if keycode != 0 {
         keycode
@@ -1810,33 +1805,50 @@ pub fn add_to_sclist(
     };
 
     with_state_mut(|s| {
-        #[cfg(not(feature = "tiny"))]
-        let ordinal = if toggle != 0 {
-            // When not the same toggle as the previous one, increment the counter.
-            if s.tailsc_last_toggle != toggle {
-                s.tailsc_toggle_counter += 1;
-            }
-            s.tailsc_last_toggle = toggle;
-            s.tailsc_toggle_counter
-        } else {
-            0
-        };
-
-        let entry = KeyStruct {
+        s.sclist.push(KeyStruct {
             keystr: scstring,
             keycode: resolved_keycode,
             menus: menus as i32,
             func: Some(function),
-            #[cfg(not(feature = "tiny"))]
-            toggle,
-            #[cfg(not(feature = "tiny"))]
-            ordinal,
-            #[cfg(feature = "nanorc")]
-            expansion: None,
-            next: None,
-        };
-        s.sclist.push(entry);
+            ..KeyStruct::default()
+        });
     });
+}
+
+/* C: void add_toggle(const char *scstring, int flag) */
+#[cfg(not(feature = "tiny"))]
+fn add_toggle(scstring: &'static str, flag: u32) {
+    const ALMOST_ALL: u32 = (MMOST | MBROWSER | MYESNO) & !MFINDINHELP;
+    let menus = if flag == NO_HELP { ALMOST_ALL } else { MMAIN };
+
+    add_to_sclist(menus, scstring, 0, do_toggle as FuncPtr);
+    with_state_mut(|s| {
+        if let Some(latest) = s.sclist.last_mut() {
+            latest.toggle = flag as i32;
+        }
+    });
+}
+
+/// Replace the classic bindings at the head of the list with the modern ones,
+/// or put the classic ones back.  C: the 'putathead' part of
+/// make_modern_bindings(), and reassigning sclist in parse_rcfile().
+#[cfg(feature = "nanorc")]
+pub fn switch_to_modern_bindings(modern: bool) {
+    let shared = with_state_mut(|s| {
+        let start = s.sclist.len() - s.common_bindings;
+        s.sclist.split_off(start)
+    });
+
+    if modern {
+        with_state_mut(|s| s.classic_bindings = std::mem::take(&mut s.sclist));
+        make_modern_bindings();
+        SET!(MODERN_BINDINGS);
+    } else {
+        with_state_mut(|s| s.sclist = std::mem::take(&mut s.classic_bindings));
+        UNSET!(MODERN_BINDINGS);
+    }
+
+    with_state_mut(|s| s.sclist.extend(shared));
 }
 
 // ---------------------------------------------------------------------------
@@ -1984,6 +1996,146 @@ pub fn epithet_of_flag(flag: u32) -> &'static str {
     }
 }
 
+#[cfg(feature = "histories")]
+const MENUS_WITH_OLDER_NEWER: u32 =
+    MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE;
+
+/* C: void make_classic_bindings(void) */
+/// Make the bindings that are different from the modern ones.
+fn make_classic_bindings() {
+    add_to_sclist(
+        (MMOST | MBROWSER) & !MFINDINHELP,
+        "^G",
+        0,
+        do_help as FuncPtr,
+    );
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "^X", 0, do_exit as FuncPtr);
+    if !ISSET!(PRESERVE) {
+        add_to_sclist(MMAIN, "^S", 0, do_savefile as FuncPtr);
+    }
+    add_to_sclist(MMAIN, "^O", 0, do_writeout as FuncPtr);
+    add_to_sclist(MMAIN, "^R", 0, do_insertfile as FuncPtr);
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^B",
+        0,
+        do_search_backward as FuncPtr,
+    );
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^F",
+        0,
+        do_search_forward as FuncPtr,
+    );
+    if !ISSET!(PRESERVE) {
+        add_to_sclist(
+            MMAIN | MBROWSER | MHELP,
+            "^Q",
+            0,
+            do_search_backward as FuncPtr,
+        );
+    }
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^W",
+        0,
+        do_search_forward as FuncPtr,
+    );
+    add_to_sclist(MMOST, "^A", 0, do_home as FuncPtr);
+    add_to_sclist(MMOST, "^E", 0, do_end as FuncPtr);
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "^P", 0, do_up as FuncPtr);
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "^N", 0, do_down as FuncPtr);
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP | MLINTER,
+        "^Y",
+        0,
+        do_page_up as FuncPtr,
+    );
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP | MLINTER,
+        "^V",
+        0,
+        do_page_down as FuncPtr,
+    );
+    add_to_sclist(MMAIN, "^C", 0, report_cursor_position as FuncPtr);
+    add_to_sclist(MMOST, "^H", 0x08, do_backspace as FuncPtr);
+    add_to_sclist(MMOST, "^D", 0, do_delete as FuncPtr);
+    #[cfg(not(feature = "tiny"))]
+    {
+        add_to_sclist(MMAIN, "^T", 0, do_execute as FuncPtr);
+    }
+    #[cfg(all(feature = "tiny", feature = "speller"))]
+    {
+        add_to_sclist(MMAIN, "^T", 0, do_spell as FuncPtr);
+    }
+    #[cfg(feature = "histories")]
+    {
+        add_to_sclist(MENUS_WITH_OLDER_NEWER, "^P", 0, get_older_item as FuncPtr);
+        add_to_sclist(MENUS_WITH_OLDER_NEWER, "^N", 0, get_newer_item as FuncPtr);
+    }
+}
+
+/* C: void make_modern_bindings(bool putathead) */
+/// Make the bindings that are different from the classic ones.  GNU nano uses
+/// ^N for Help when terminfo says that the Backspace key produces ^H; without
+/// access to terminfo, assume that it doesn't, as is so on most terminals.
+fn make_modern_bindings() {
+    // Upstream uses ^N for Help when ^H is what the <Backspace> key produces.  That
+    // cannot be asked here, and hardly any terminal is like that nowadays.
+    add_to_sclist(
+        (MMOST | MBROWSER) & !MFINDINHELP,
+        "^H",
+        0,
+        do_help as FuncPtr,
+    );
+    add_to_sclist(MHELP, "^H", 0, do_exit as FuncPtr);
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "^Q", 0, do_exit as FuncPtr);
+    add_to_sclist(MMAIN, "^S", 0, do_savefile as FuncPtr);
+    add_to_sclist(MMAIN, "^W", 0, do_writeout as FuncPtr);
+    add_to_sclist(MMAIN, "^O", 0, do_insertfile as FuncPtr);
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^B",
+        0,
+        do_search_backward as FuncPtr,
+    );
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^F",
+        0,
+        do_search_forward as FuncPtr,
+    );
+    add_to_sclist(
+        MMAIN | MBROWSER | MHELP,
+        "^D",
+        0,
+        do_findprevious as FuncPtr,
+    );
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "^G", 0, do_findnext as FuncPtr);
+    add_to_sclist(MMAIN, "^R", 0, do_replace as FuncPtr);
+    add_to_sclist(MMAIN, "^T", 0, do_gotolinecolumn as FuncPtr);
+    add_to_sclist(MMAIN, "^P", 0, report_cursor_position as FuncPtr);
+    #[cfg(not(feature = "tiny"))]
+    {
+        add_to_sclist(MMAIN, "^Z", 0, do_undo as FuncPtr);
+        add_to_sclist(MMAIN, "^Y", 0, do_redo as FuncPtr);
+        add_to_sclist(MMAIN, "^A", 0, do_mark as FuncPtr);
+        add_to_sclist(MMAIN, "^E", 0, do_execute as FuncPtr);
+    }
+    add_to_sclist(MMAIN, "^X", 0, cut_text as FuncPtr);
+    add_to_sclist(MMAIN, "^C", 0, copy_text as FuncPtr);
+    add_to_sclist(MMAIN, "^V", 0, paste_text as FuncPtr);
+    #[cfg(all(feature = "tiny", feature = "speller"))]
+    {
+        add_to_sclist(MMAIN, "^E", 0, do_spell as FuncPtr);
+    }
+    #[cfg(feature = "histories")]
+    {
+        add_to_sclist(MENUS_WITH_OLDER_NEWER, "^P", 0, get_older_item as FuncPtr);
+        add_to_sclist(MENUS_WITH_OLDER_NEWER, "^N", 0, get_newer_item as FuncPtr);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shortcut_init — build the allfuncs and sclist tables
 // ---------------------------------------------------------------------------
@@ -1997,8 +2149,6 @@ pub fn shortcut_init() {
         s.allfuncs.clear();
         s.sclist.clear();
         s.exitfunc = None;
-        s.tailsc_toggle_counter = 0;
-        s.tailsc_last_toggle = 0;
         #[cfg(feature = "nanorc")]
         {
             s.commandname = None;
@@ -2123,7 +2273,6 @@ pub fn shortcut_init() {
     let newer_gist = "Recall the next search/replace string";
     #[cfg(not(feature = "tiny"))]
     let dos_gist = "Toggle the use of DOS format";
-    let mac_gist = "Toggle the use of Mac format";
     #[cfg(not(feature = "tiny"))]
     let append_gist = "Toggle appending";
     #[cfg(not(feature = "tiny"))]
@@ -2179,17 +2328,6 @@ pub fn shortcut_init() {
     let nextlint_gist = "Go to next linter msg";
     #[cfg(feature = "formatter")]
     let formatter_gist = "Invoke a program to format/arrange/manipulate the buffer";
-
-    // Determine help_key.  C: help_key = (bsp_string && *bsp_string != 0x08) ?
-    // "^H" : "^N" — i.e. "^H" whenever the terminal's Backspace is not ^H, which
-    // is the case for essentially every modern terminal (Backspace is 0x7F).
-    // crossterm exposes no terminfo "kb" capability and reports the physical
-    // Backspace key as KeyCode::Backspace (bound below via "Bsp"), so default to
-    // "^H" — the value C produces on modern terminals.  help_key is added before
-    // the (now shadowed) ^H->backspace entry, and get_shortcut returns the first
-    // match, so ^H -> Help while the real Backspace key still deletes; this also
-    // frees ^N for do_down (the previous "^N" default collided with it).
-    let help_key: &'static str = "^H";
 
     const BLANKAFTER: bool = true; // C: #define BLANKAFTER TRUE
     const TOGETHER: bool = false;
@@ -3082,13 +3220,6 @@ pub fn shortcut_init() {
             dos_gist,
             TOGETHER,
         );
-        add_to_funcs(
-            mac_format as FuncPtr,
-            MWRITEFILE,
-            "Mac Format",
-            mac_gist,
-            TOGETHER,
-        );
 
         if !is_restricted {
             add_to_funcs(
@@ -3249,713 +3380,353 @@ pub fn shortcut_init() {
         );
     }
 
+    let (using_utf8, on_a_vt) = with_state(|s| (s.using_utf8, s.on_a_vt));
+    let arrows = cfg!(feature = "utf8") && using_utf8;
+    // On a Linux console, ^/ gets typed as ^-.
+    let slash_or_dash = if cfg!(target_os = "linux") && on_a_vt {
+        "^-"
+    } else {
+        "^/"
+    };
+
     // ---- Link key combos to functions ----
+    if ISSET!(MODERN_BINDINGS) {
+        make_modern_bindings();
+    } else {
+        make_classic_bindings();
+    }
+    let varying = with_state(|s| s.sclist.len());
 
-    // On Linux console, use "^-" instead of "^/" for goto-line.
-    // C: #ifdef __linux__
-    //    #define SLASH_OR_DASH  (on_a_vt) ? "^-" : "^/"
-    //    #else
-    //    #define SLASH_OR_DASH  "^/"
-    let on_a_vt_now = with_state(|s| s.on_a_vt);
-    #[cfg(target_os = "linux")]
-    let _slash_or_dash: &'static str = if on_a_vt_now { "^-" } else { "^/" };
-    #[cfg(not(target_os = "linux"))]
-    let slash_or_dash: &'static str = "^/";
-
-    add_to_sclist(MMOST | MBROWSER, "^M", '\r' as i32, do_enter as FuncPtr, 0);
-    add_to_sclist(MMOST | MBROWSER, "Enter", KEY_ENTER, do_enter as FuncPtr, 0);
-    add_to_sclist(MMOST, "^I", '\t' as i32, do_tab as FuncPtr, 0);
-    add_to_sclist(MMOST, "Tab", '\t' as i32, do_tab as FuncPtr, 0);
-    add_to_sclist(
-        MMAIN | MBROWSER | MHELP,
-        "^B",
-        0,
-        do_search_backward as FuncPtr,
-        0,
-    );
-    add_to_sclist(
-        MMAIN | MBROWSER | MHELP,
-        "^F",
-        0,
-        do_search_forward as FuncPtr,
-        0,
-    );
-
-    let modern =
-        with_state(|s| (s.flags[flag_index(MODERN_BINDINGS)] & flag_mask(MODERN_BINDINGS)) != 0);
-
-    if modern {
+    add_to_sclist(MMOST | MBROWSER, "^M", '\r' as i32, do_enter as FuncPtr);
+    add_to_sclist(MMOST, "^I", '\t' as i32, do_tab as FuncPtr);
+    add_to_sclist(MMOST, "Bsp", KEY_BACKSPACE, do_backspace as FuncPtr);
+    add_to_sclist(MMOST, "Del", KEY_DC, do_delete as FuncPtr);
+    if arrows {
         add_to_sclist(
-            (MMOST | MBROWSER) & !MFINDINHELP,
-            help_key,
-            0,
-            do_help as FuncPtr,
-            0,
+            MMOST | MBROWSER | MHELP,
+            "\u{25c2}",
+            KEY_LEFT,
+            do_left as FuncPtr,
         );
-        add_to_sclist(MHELP, help_key, 0, do_exit as FuncPtr, 0);
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "^Q", 0, do_exit as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^S", 0, do_savefile as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^W", 0, do_writeout as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^O", 0, do_insertfile as FuncPtr, 0);
+        add_to_sclist(
+            MMOST | MBROWSER | MHELP,
+            "\u{25b8}",
+            KEY_RIGHT,
+            do_right as FuncPtr,
+        );
         add_to_sclist(
             MMAIN | MBROWSER | MHELP,
-            "^D",
-            0,
-            do_findprevious as FuncPtr,
-            0,
+            "\u{25b4}",
+            KEY_UP,
+            do_up as FuncPtr,
         );
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "^G", 0, do_findnext as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^R", 0, do_replace as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^T", 0, do_gotolinecolumn as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^P", 0, report_cursor_position as FuncPtr, 0);
+        add_to_sclist(
+            MMAIN | MBROWSER | MHELP,
+            "\u{25be}",
+            KEY_DOWN,
+            do_down as FuncPtr,
+        );
+        add_to_sclist(
+            MSOME,
+            "^\u{25c2}",
+            CONTROL_LEFT as i32,
+            to_prev_word as FuncPtr,
+        );
+        add_to_sclist(
+            MSOME,
+            "^\u{25b8}",
+            CONTROL_RIGHT as i32,
+            to_next_word as FuncPtr,
+        );
         #[cfg(not(feature = "tiny"))]
         {
-            add_to_sclist(MMAIN, "^Z", 0, do_undo as FuncPtr, 0);
-            add_to_sclist(MMAIN, "^Y", 0, do_redo as FuncPtr, 0);
-            add_to_sclist(MMAIN, "^A", 0, do_mark as FuncPtr, 0);
-        }
-        add_to_sclist(MMAIN, "^X", 0, cut_text as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^C", 0, copy_text as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^V", 0, paste_text as FuncPtr, 0);
-    } else {
-        add_to_sclist(
-            (MMOST | MBROWSER) & !MFINDINHELP,
-            "^G",
-            0,
-            do_help as FuncPtr,
-            0,
-        );
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "^X", 0, do_exit as FuncPtr, 0);
-        let preserve = with_state(|s| (s.flags[flag_index(PRESERVE)] & flag_mask(PRESERVE)) != 0);
-        if !preserve {
-            add_to_sclist(MMAIN, "^S", 0, do_savefile as FuncPtr, 0);
-        }
-        add_to_sclist(MMAIN, "^O", 0, do_writeout as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^R", 0, do_insertfile as FuncPtr, 0);
-        let preserve2 = with_state(|s| (s.flags[flag_index(PRESERVE)] & flag_mask(PRESERVE)) != 0);
-        if !preserve2 {
             add_to_sclist(
-                MMAIN | MBROWSER | MHELP,
-                "^Q",
-                0,
-                do_search_backward as FuncPtr,
-                0,
+                MMAIN | MHELP,
+                "M-\u{25b4}",
+                ALT_UP as i32,
+                do_scroll_up as FuncPtr,
+            );
+            add_to_sclist(
+                MMAIN | MHELP,
+                "M-\u{25be}",
+                ALT_DOWN as i32,
+                do_scroll_down as FuncPtr,
             );
         }
         add_to_sclist(
-            MMAIN | MBROWSER | MHELP,
-            "^W",
-            0,
-            do_search_forward as FuncPtr,
-            0,
-        );
-        add_to_sclist(MMOST, "^A", 0, do_home as FuncPtr, 0);
-        add_to_sclist(MMOST, "^E", 0, do_end as FuncPtr, 0);
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "^P", 0, do_up as FuncPtr, 0);
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "^N", 0, do_down as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN | MBROWSER | MHELP | MLINTER,
-            "^Y",
-            0,
-            do_page_up as FuncPtr,
-            0,
+            MMAIN | MBROWSER | MLINTER,
+            "^\u{25b4}",
+            CONTROL_UP as i32,
+            to_prev_block as FuncPtr,
         );
         add_to_sclist(
-            MMAIN | MBROWSER | MHELP | MLINTER,
-            "^V",
-            0,
-            do_page_down as FuncPtr,
-            0,
+            MMAIN | MBROWSER | MLINTER,
+            "^\u{25be}",
+            CONTROL_DOWN as i32,
+            to_next_block as FuncPtr,
         );
-        add_to_sclist(MMAIN, "^C", 0, report_cursor_position as FuncPtr, 0);
-        add_to_sclist(MMOST, "^H", '\x08' as i32, do_backspace as FuncPtr, 0);
-        add_to_sclist(MMOST, "^D", 0, do_delete as FuncPtr, 0);
-    }
-
-    add_to_sclist(MMOST, "Bsp", KEY_BACKSPACE, do_backspace as FuncPtr, 0);
-    add_to_sclist(
-        MMOST,
-        "Sh-Del",
-        SHIFT_DELETE as i32,
-        do_backspace as FuncPtr,
-        0,
-    );
-    add_to_sclist(MMOST, "Del", KEY_DC, do_delete as FuncPtr, 0);
-    add_to_sclist(MMAIN, "Ins", KEY_IC, do_insertfile as FuncPtr, 0);
-    add_to_sclist(MMAIN, "^\\", 0, do_replace as FuncPtr, 0);
-    add_to_sclist(MMAIN, "M-R", 0, do_replace as FuncPtr, 0);
-    add_to_sclist(MMOST, "^K", 0, cut_text as FuncPtr, 0);
-
-    #[cfg(feature = "tiny")]
-    {
-        add_to_sclist(MMAIN, "M-6", 0, copy_text as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-^", 0, copy_text as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^U", 0, paste_text as FuncPtr, 0);
-        #[cfg(feature = "speller")]
+        #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
         {
-            let execute_key = if modern { "^E" } else { "^T" };
-            add_to_sclist(MMAIN, execute_key, 0, do_spell as FuncPtr, 0);
-        }
-    }
-    #[cfg(not(feature = "tiny"))]
-    {
-        add_to_sclist(MMOST, "M-6", 0, copy_text as FuncPtr, 0);
-        add_to_sclist(MMOST, "M-^", 0, copy_text as FuncPtr, 0);
-        add_to_sclist(MMOST, "^U", 0, paste_text as FuncPtr, 0);
-        let execute_key = if modern { "^E" } else { "^T" };
-        add_to_sclist(MMAIN, execute_key, 0, do_execute as FuncPtr, 0);
-        #[cfg(feature = "speller")]
-        {
-            let preserve3 =
-                with_state(|s| (s.flags[flag_index(PRESERVE)] & flag_mask(PRESERVE)) != 0);
-            if !preserve3 {
-                add_to_sclist(MEXECUTE, "^S", 0, do_spell as FuncPtr, 0);
+            if !on_a_vt {
+                add_to_sclist(
+                    MMAIN,
+                    "M-\u{25c2}",
+                    ALT_LEFT as i32,
+                    switch_to_prev_buffer as FuncPtr,
+                );
+                add_to_sclist(
+                    MMAIN,
+                    "M-\u{25b8}",
+                    ALT_RIGHT as i32,
+                    switch_to_next_buffer as FuncPtr,
+                );
             }
-            add_to_sclist(MEXECUTE, "^T", 0, do_spell as FuncPtr, 0);
+        }
+    } else {
+        add_to_sclist(
+            MMOST | MBROWSER | MHELP,
+            "Left",
+            KEY_LEFT,
+            do_left as FuncPtr,
+        );
+        add_to_sclist(
+            MMOST | MBROWSER | MHELP,
+            "Right",
+            KEY_RIGHT,
+            do_right as FuncPtr,
+        );
+        add_to_sclist(MMAIN | MBROWSER | MHELP, "Up", KEY_UP, do_up as FuncPtr);
+        add_to_sclist(
+            MMAIN | MBROWSER | MHELP,
+            "Down",
+            KEY_DOWN,
+            do_down as FuncPtr,
+        );
+        add_to_sclist(MSOME, "^Left", CONTROL_LEFT as i32, to_prev_word as FuncPtr);
+        add_to_sclist(
+            MSOME,
+            "^Right",
+            CONTROL_RIGHT as i32,
+            to_next_word as FuncPtr,
+        );
+        #[cfg(not(feature = "tiny"))]
+        {
+            add_to_sclist(
+                MMAIN | MHELP,
+                "M-Up",
+                ALT_UP as i32,
+                do_scroll_up as FuncPtr,
+            );
+            add_to_sclist(
+                MMAIN | MHELP,
+                "M-Down",
+                ALT_DOWN as i32,
+                do_scroll_down as FuncPtr,
+            );
+        }
+        add_to_sclist(
+            MMAIN | MBROWSER | MLINTER,
+            "^Up",
+            CONTROL_UP as i32,
+            to_prev_block as FuncPtr,
+        );
+        add_to_sclist(
+            MMAIN | MBROWSER | MLINTER,
+            "^Down",
+            CONTROL_DOWN as i32,
+            to_next_block as FuncPtr,
+        );
+        #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
+        {
+            if !on_a_vt {
+                add_to_sclist(
+                    MMAIN,
+                    "M-Left",
+                    ALT_LEFT as i32,
+                    switch_to_prev_buffer as FuncPtr,
+                );
+                add_to_sclist(
+                    MMAIN,
+                    "M-Right",
+                    ALT_RIGHT as i32,
+                    switch_to_next_buffer as FuncPtr,
+                );
+            }
         }
     }
-
-    #[cfg(feature = "justify")]
-    {
-        add_to_sclist(MMAIN, "^J", '\n' as i32, do_justify as FuncPtr, 0);
-    }
-    #[cfg(feature = "linter")]
-    {
-        add_to_sclist(MEXECUTE, "^Y", 0, do_linter as FuncPtr, 0);
-    }
-    #[cfg(feature = "formatter")]
-    {
-        add_to_sclist(MEXECUTE, "^O", 0, do_formatter as FuncPtr, 0);
-    }
-
-    // slash_or_dash is not 'static, so we need a trick.
-    // In C, SLASH_OR_DASH is a macro that expands to a string literal.
-    // We store the resolved value in the sclist entry.
-    // Use 'static strings based on compile-time platform + runtime on_a_vt.
-    #[cfg(target_os = "linux")]
-    {
-        if on_a_vt_now {
-            add_to_sclist(MMAIN, "^-", 0, do_gotolinecolumn as FuncPtr, 0);
-        } else {
-            add_to_sclist(MMAIN, "^/", 0, do_gotolinecolumn as FuncPtr, 0);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        add_to_sclist(MMAIN, "^/", 0, do_gotolinecolumn as FuncPtr, 0);
-    }
-    add_to_sclist(MMAIN, "M-G", 0, do_gotolinecolumn as FuncPtr, 0);
-    add_to_sclist(MMAIN, "^_", 0, do_gotolinecolumn as FuncPtr, 0);
     add_to_sclist(
         MMAIN | MBROWSER | MHELP | MLINTER,
         "PgUp",
         KEY_PPAGE,
         do_page_up as FuncPtr,
-        0,
     );
     add_to_sclist(
         MMAIN | MBROWSER | MHELP | MLINTER,
         "PgDn",
         KEY_NPAGE,
         do_page_down as FuncPtr,
-        0,
     );
-    add_to_sclist(
-        MBROWSER | MHELP,
-        "Bsp",
-        KEY_BACKSPACE,
-        do_page_up as FuncPtr,
-        0,
-    );
-    add_to_sclist(
-        MBROWSER | MHELP,
-        "Sh-Del",
-        SHIFT_DELETE as i32,
-        do_page_up as FuncPtr,
-        0,
-    );
-    add_to_sclist(MBROWSER | MHELP, "Space", 0x20, do_page_down as FuncPtr, 0);
-    add_to_sclist(MMAIN | MHELP, "M-\\", 0, to_first_line as FuncPtr, 0);
+    add_to_sclist(MMOST, "Home", KEY_HOME, do_home as FuncPtr);
+    add_to_sclist(MMOST, "End", KEY_END, do_end as FuncPtr);
+    add_to_sclist(MMAIN | MHELP, "M-\\", 0, to_first_line as FuncPtr);
+    add_to_sclist(MMAIN | MHELP, "M-/", 0, to_last_line as FuncPtr);
     add_to_sclist(
         MMAIN | MHELP,
         "^Home",
         CONTROL_HOME as i32,
         to_first_line as FuncPtr,
-        0,
     );
-    add_to_sclist(MMAIN | MHELP, "M-/", 0, to_last_line as FuncPtr, 0);
     add_to_sclist(
         MMAIN | MHELP,
         "^End",
         CONTROL_END as i32,
         to_last_line as FuncPtr,
-        0,
     );
+    add_to_sclist(MMAIN, "^\\", 0, do_replace as FuncPtr);
+    add_to_sclist(MMAIN, "M-R", 0, do_replace as FuncPtr);
+    add_to_sclist(MMOST, "^K", 0, cut_text as FuncPtr);
+    #[cfg(feature = "tiny")]
+    {
+        add_to_sclist(MMAIN, "M-6", 0, copy_text as FuncPtr);
+        add_to_sclist(MMAIN, "^U", 0, paste_text as FuncPtr);
+    }
+    #[cfg(not(feature = "tiny"))]
+    {
+        add_to_sclist(MMOST, "M-6", 0, copy_text as FuncPtr);
+        add_to_sclist(MMOST, "^U", 0, paste_text as FuncPtr);
+    }
     add_to_sclist(
         MMAIN | MBROWSER | MHELP,
         "M-B",
         0,
         do_findprevious as FuncPtr,
-        0,
     );
-    add_to_sclist(
-        MMAIN | MBROWSER | MHELP,
-        "M-F",
-        0,
-        do_findnext as FuncPtr,
-        0,
-    );
-    add_to_sclist(
-        MMAIN | MBROWSER | MHELP,
-        "M-W",
-        0,
-        do_findnext as FuncPtr,
-        0,
-    );
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "M-F", 0, do_findnext as FuncPtr);
     add_to_sclist(
         MMAIN | MBROWSER | MHELP,
         "M-Q",
         0,
         do_findprevious as FuncPtr,
-        0,
     );
-
-    #[cfg(feature = "tiny")]
-    {
-        #[cfg(feature = "linenumbers")]
-        {
-            add_to_sclist(MMAIN, "M-N", 0, toggle_numbers as FuncPtr, 0);
-        }
-        #[cfg(not(feature = "linenumbers"))]
-        {
-            add_to_sclist(MMAIN, "M-N", 0, to_next_word as FuncPtr, 0);
-        }
-        add_to_sclist(MMAIN, "M-D", 0, to_prev_word as FuncPtr, 0);
-    }
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "M-W", 0, do_findnext as FuncPtr);
+    add_to_sclist(MMAIN, slash_or_dash, 0, do_gotolinecolumn as FuncPtr);
+    add_to_sclist(MMAIN, "M-G", 0, do_gotolinecolumn as FuncPtr);
     #[cfg(not(feature = "tiny"))]
     {
-        add_to_sclist(MMAIN, "M-]", 0, do_find_bracket as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-A", 0, do_mark as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^6", 0, do_mark as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^^", 0, do_mark as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-}", 0, do_indent as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-{", 0, do_unindent as FuncPtr, 0);
-        add_to_sclist(MMAIN, "Sh-Tab", SHIFT_TAB as i32, do_unindent as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-:", 0, record_macro as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-;", 0, run_macro as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-U", 0, do_undo as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-E", 0, do_redo as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN,
-            "M-Bsp",
-            CONTROL_SHIFT_DELETE as i32,
-            chop_previous_word as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN,
-            "Sh-^Del",
-            CONTROL_SHIFT_DELETE as i32,
-            chop_previous_word as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN,
-            "^Del",
-            CONTROL_DELETE as i32,
-            chop_next_word as FuncPtr,
-            0,
-        );
-        add_to_sclist(MMAIN, "M-Del", ALT_DELETE as i32, zap_text as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-U", 0, do_undo as FuncPtr);
+        add_to_sclist(MMAIN, "M-E", 0, do_redo as FuncPtr);
+        add_to_sclist(MMAIN, "M-A", 0, do_mark as FuncPtr);
+        add_to_sclist(MMAIN, "^6", 0, do_mark as FuncPtr);
+        add_to_sclist(MMAIN, "M-<", 0, do_scroll_left as FuncPtr);
+        add_to_sclist(MMAIN, "M->", 0, do_scroll_right as FuncPtr);
+        add_to_sclist(MMAIN, "^L", 0, do_center as FuncPtr);
         add_to_sclist(
             MMAIN,
             "M-Ins",
             ALT_INSERT as i32,
             put_or_lift_anchor as FuncPtr,
-            0,
         );
-        add_to_sclist(MMAIN, "M-Home", ALT_HOME as i32, to_top_row as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-End", ALT_END as i32, to_bottom_row as FuncPtr, 0);
         add_to_sclist(
             MMAIN,
             "M-PgUp",
             ALT_PAGEUP as i32,
             to_prev_anchor as FuncPtr,
-            0,
         );
         add_to_sclist(
             MMAIN,
             "M-PgDn",
             ALT_PAGEDOWN as i32,
             to_next_anchor as FuncPtr,
-            0,
         );
-        add_to_sclist(MMAIN, "M-\"", 0, put_or_lift_anchor as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-'", 0, to_next_anchor as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-\"", 0, put_or_lift_anchor as FuncPtr);
+        add_to_sclist(MMAIN, "M-'", 0, to_next_anchor as FuncPtr);
+        add_to_sclist(MMAIN, "M-]", 0, do_find_bracket as FuncPtr);
+        add_to_sclist(MMAIN, "M-:", 0, record_macro as FuncPtr);
+        add_to_sclist(MMAIN, "M-;", 0, run_macro as FuncPtr);
     }
-
+    #[cfg(feature = "multibuffer")]
+    {
+        add_to_sclist(MMAIN, "M-,", 0, switch_to_prev_buffer as FuncPtr);
+        add_to_sclist(MMAIN, "M-.", 0, switch_to_next_buffer as FuncPtr);
+    }
     #[cfg(feature = "wordcomp")]
     {
-        add_to_sclist(MMAIN, "^]", 0, complete_a_word as FuncPtr, 0);
+        add_to_sclist(MMAIN, "^]", 0, complete_a_word as FuncPtr);
     }
     #[cfg(feature = "comment")]
     {
-        add_to_sclist(MMAIN, "M-3", 0, do_comment as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-3", 0, do_comment as FuncPtr);
     }
-
-    add_to_sclist(MMOST & !MMAIN, "^B", 0, do_left as FuncPtr, 0);
-    add_to_sclist(MMOST & !MMAIN, "^F", 0, do_right as FuncPtr, 0);
-
-    // UTF-8 arrow symbols vs plain arrow key names
-    let use_utf8 = with_state(|s| s.using_utf8);
-    #[cfg(feature = "utf8")]
-    if use_utf8 {
-        // U+25C2 BLACK LEFT-POINTING SMALL TRIANGLE  = "\u{25c2}" = "\xE2\x97\x82"
-        // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE = "\u{25b8}" = "\xE2\x96\xb8"
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "◂",
-            KEY_LEFT,
-            do_left as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "▸",
-            KEY_RIGHT,
-            do_right as FuncPtr,
-            0,
-        );
-        add_to_sclist(MSOME, "^◂", CONTROL_LEFT as i32, to_prev_word as FuncPtr, 0);
-        add_to_sclist(
-            MSOME,
-            "^▸",
-            CONTROL_RIGHT as i32,
-            to_next_word as FuncPtr,
-            0,
-        );
-        #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
-        {
-            if !on_a_vt_now {
-                add_to_sclist(
-                    MMAIN,
-                    "M-◂",
-                    ALT_LEFT as i32,
-                    switch_to_prev_buffer as FuncPtr,
-                    0,
-                );
-                add_to_sclist(
-                    MMAIN,
-                    "M-▸",
-                    ALT_RIGHT as i32,
-                    switch_to_next_buffer as FuncPtr,
-                    0,
-                );
-            }
-        }
-    } else {
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "Left",
-            KEY_LEFT,
-            do_left as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "Right",
-            KEY_RIGHT,
-            do_right as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MSOME,
-            "^Left",
-            CONTROL_LEFT as i32,
-            to_prev_word as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MSOME,
-            "^Right",
-            CONTROL_RIGHT as i32,
-            to_next_word as FuncPtr,
-            0,
-        );
-        #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
-        {
-            if !on_a_vt_now {
-                add_to_sclist(
-                    MMAIN,
-                    "M-Left",
-                    ALT_LEFT as i32,
-                    switch_to_prev_buffer as FuncPtr,
-                    0,
-                );
-                add_to_sclist(
-                    MMAIN,
-                    "M-Right",
-                    ALT_RIGHT as i32,
-                    switch_to_next_buffer as FuncPtr,
-                    0,
-                );
-            }
-        }
-    }
-    #[cfg(not(feature = "utf8"))]
-    {
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "Left",
-            KEY_LEFT,
-            do_left as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMOST | MBROWSER | MHELP,
-            "Right",
-            KEY_RIGHT,
-            do_right as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MSOME,
-            "^Left",
-            CONTROL_LEFT as i32,
-            to_prev_word as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MSOME,
-            "^Right",
-            CONTROL_RIGHT as i32,
-            to_next_word as FuncPtr,
-            0,
-        );
-        #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
-        {
-            if !on_a_vt_now {
-                add_to_sclist(
-                    MMAIN,
-                    "M-Left",
-                    ALT_LEFT as i32,
-                    switch_to_prev_buffer as FuncPtr,
-                    0,
-                );
-                add_to_sclist(
-                    MMAIN,
-                    "M-Right",
-                    ALT_RIGHT as i32,
-                    switch_to_next_buffer as FuncPtr,
-                    0,
-                );
-            }
-        }
-    }
-
-    add_to_sclist(MMOST, "M-Space", 0, to_prev_word as FuncPtr, 0);
-    add_to_sclist(MMOST, "^Space", 0, to_next_word as FuncPtr, 0);
-    add_to_sclist(MMOST, "Home", KEY_HOME, do_home as FuncPtr, 0);
-    add_to_sclist(MMOST, "End", KEY_END, do_end as FuncPtr, 0);
-
-    #[cfg(feature = "utf8")]
-    if use_utf8 {
-        // U+25B4 BLACK UP-POINTING SMALL TRIANGLE   = "\u{25b4}" = "\xE2\x96\xb4"
-        // U+25BE BLACK DOWN-POINTING SMALL TRIANGLE = "\u{25be}" = "\xE2\x96\xbe"
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "▴", KEY_UP, do_up as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN | MBROWSER | MHELP,
-            "▾",
-            KEY_DOWN,
-            do_down as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^▴",
-            CONTROL_UP as i32,
-            to_prev_block as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^▾",
-            CONTROL_DOWN as i32,
-            to_next_block as FuncPtr,
-            0,
-        );
-    } else {
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "Up", KEY_UP, do_up as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN | MBROWSER | MHELP,
-            "Down",
-            KEY_DOWN,
-            do_down as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^Up",
-            CONTROL_UP as i32,
-            to_prev_block as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^Down",
-            CONTROL_DOWN as i32,
-            to_next_block as FuncPtr,
-            0,
-        );
-    }
-    #[cfg(not(feature = "utf8"))]
-    {
-        add_to_sclist(MMAIN | MBROWSER | MHELP, "Up", KEY_UP, do_up as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN | MBROWSER | MHELP,
-            "Down",
-            KEY_DOWN,
-            do_down as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^Up",
-            CONTROL_UP as i32,
-            to_prev_block as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MMAIN | MBROWSER | MLINTER,
-            "^Down",
-            CONTROL_DOWN as i32,
-            to_next_block as FuncPtr,
-            0,
-        );
-    }
-
-    add_to_sclist(MMAIN, "M-7", 0, to_prev_block as FuncPtr, 0);
-    add_to_sclist(MMAIN, "M-8", 0, to_next_block as FuncPtr, 0);
-    #[cfg(feature = "justify")]
-    {
-        add_to_sclist(MMAIN, "M-(", 0, to_para_begin as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-9", 0, to_para_begin as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-)", 0, to_para_end as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-0", 0, to_para_end as FuncPtr, 0);
-    }
-
+    add_to_sclist(MMOST & !MMAIN, "^B", 0, do_left as FuncPtr);
+    add_to_sclist(MMOST & !MMAIN, "^F", 0, do_right as FuncPtr);
+    add_to_sclist((MMOST & !MMAIN) | MYESNO, "^C", 0, do_cancel as FuncPtr);
+    add_to_sclist(MMOST, "M-V", 0, do_verbatim_input as FuncPtr);
     #[cfg(not(feature = "tiny"))]
     {
-        #[cfg(feature = "utf8")]
-        if use_utf8 {
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-▴",
-                ALT_UP as i32,
-                do_scroll_up as FuncPtr,
-                0,
-            );
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-▾",
-                ALT_DOWN as i32,
-                do_scroll_down as FuncPtr,
-                0,
-            );
-        } else {
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-Up",
-                ALT_UP as i32,
-                do_scroll_up as FuncPtr,
-                0,
-            );
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-Down",
-                ALT_DOWN as i32,
-                do_scroll_down as FuncPtr,
-                0,
-            );
-        }
-        #[cfg(not(feature = "utf8"))]
-        {
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-Up",
-                ALT_UP as i32,
-                do_scroll_up as FuncPtr,
-                0,
-            );
-            add_to_sclist(
-                MMAIN | MHELP,
-                "M-Down",
-                ALT_DOWN as i32,
-                do_scroll_down as FuncPtr,
-                0,
-            );
-        }
-    }
-
-    #[cfg(any(not(feature = "tiny"), feature = "help"))]
-    {
-        add_to_sclist(MMAIN | MHELP, "M--", 0, do_scroll_up as FuncPtr, 0);
-        add_to_sclist(MMAIN | MHELP, "M-_", 0, do_scroll_up as FuncPtr, 0);
-        add_to_sclist(MMAIN | MHELP, "M-+", 0, do_scroll_down as FuncPtr, 0);
-        add_to_sclist(MMAIN | MHELP, "M-=", 0, do_scroll_down as FuncPtr, 0);
-    }
-
-    #[cfg(feature = "multibuffer")]
-    {
-        add_to_sclist(MMAIN, "M-,", 0, switch_to_prev_buffer as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-.", 0, switch_to_next_buffer as FuncPtr, 0);
-    }
-
-    add_to_sclist(MMOST, "M-V", 0, do_verbatim_input as FuncPtr, 0);
-
-    #[cfg(not(feature = "tiny"))]
-    {
-        add_to_sclist(MMAIN, "M-T", 0, cut_till_eof as FuncPtr, 0);
-        add_to_sclist(MEXECUTE, "^V", 0, cut_till_eof as FuncPtr, 0);
-        add_to_sclist(MEXECUTE, "^Z", 0, do_suspend as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^Z", 0, suggest_ctrlT_ctrlZ as FuncPtr, 0);
-        add_to_sclist(
-            MMAIN,
-            "M-D",
-            0,
-            count_lines_words_and_characters as FuncPtr,
-            0,
-        );
+        add_to_sclist(MMAIN, "M-D", 0, count_lines_words_and_characters as FuncPtr);
+        add_to_sclist(MMAIN, "^^", 0, do_mark as FuncPtr);
+        add_to_sclist(MMOST, "M-^", 0, copy_text as FuncPtr);
     }
     #[cfg(feature = "tiny")]
     {
-        add_to_sclist(MMAIN, "M-H", 0, do_help as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-^", 0, copy_text as FuncPtr);
+        add_to_sclist(MMAIN, "M-H", 0, do_help as FuncPtr);
+        #[cfg(feature = "linenumbers")]
+        {
+            add_to_sclist(MMAIN, "M-N", 0, toggle_numbers as FuncPtr);
+        }
+        #[cfg(not(feature = "linenumbers"))]
+        {
+            add_to_sclist(MMAIN, "M-N", 0, to_next_word as FuncPtr);
+        }
+        add_to_sclist(MMAIN, "M-D", 0, to_prev_word as FuncPtr);
     }
-
     #[cfg(feature = "justify")]
     {
-        add_to_sclist(MMAIN, "M-J", 0, do_full_justify as FuncPtr, 0);
-        add_to_sclist(MEXECUTE, "^J", 0, do_full_justify as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-(", 0, to_para_begin as FuncPtr);
+        add_to_sclist(MMAIN, "M-)", 0, to_para_end as FuncPtr);
+        add_to_sclist(MMAIN, "M-9", 0, to_para_begin as FuncPtr);
+        add_to_sclist(MMAIN, "M-0", 0, to_para_end as FuncPtr);
+        add_to_sclist(MMAIN, "^J", '\n' as i32, do_justify as FuncPtr);
+        add_to_sclist(MMAIN, "M-J", 0, do_full_justify as FuncPtr);
+        add_to_sclist(MEXECUTE, "^J", 0, do_full_justify as FuncPtr);
     }
-
     #[cfg(not(feature = "tiny"))]
     {
-        add_to_sclist(MMAIN, "M-<", 0, do_scroll_left as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M->", 0, do_scroll_right as FuncPtr, 0);
-        add_to_sclist(MMAIN, "^L", 0, do_center as FuncPtr, 0);
-        add_to_sclist(MMAIN, "M-%", 0, do_cycle as FuncPtr, 0);
+        add_to_sclist(MMAIN, "M-}", 0, do_indent as FuncPtr);
+        add_to_sclist(MMAIN, "M-{", 0, do_unindent as FuncPtr);
+        add_to_sclist(MMAIN, "Sh-Tab", SHIFT_TAB as i32, do_unindent as FuncPtr);
+        add_to_sclist(
+            MMAIN,
+            "M-Bsp",
+            CONTROL_SHIFT_DELETE as i32,
+            chop_previous_word as FuncPtr,
+        );
+        add_to_sclist(
+            MMAIN,
+            "Sh-^Del",
+            CONTROL_SHIFT_DELETE as i32,
+            chop_previous_word as FuncPtr,
+        );
+        add_to_sclist(
+            MMAIN,
+            "^Del",
+            CONTROL_DELETE as i32,
+            chop_next_word as FuncPtr,
+        );
+        add_to_sclist(MMAIN, "M-Del", ALT_DELETE as i32, zap_text as FuncPtr);
+        add_to_sclist(MMAIN, "M-T", 0, cut_till_eof as FuncPtr);
+        add_to_sclist(MMAIN, "^Z", 0, suggest_ctrlT_ctrlZ as FuncPtr);
+        add_to_sclist(MMAIN, "M-Home", ALT_HOME as i32, to_top_row as FuncPtr);
+        add_to_sclist(MMAIN, "M-End", ALT_END as i32, to_bottom_row as FuncPtr);
+        add_to_sclist(MMAIN, "M-%", 0, do_cycle as FuncPtr);
         add_to_sclist(
             (MMOST | MBROWSER | MHELP | MYESNO) & !MMAIN,
             "^L",
             0,
             full_refresh as FuncPtr,
-            0,
         );
     }
-
-    // C: #if defined(ENABLE_EXTRA) && defined(NCURSES_VERSION_PATCH)
-    #[cfg(feature = "extra")]
-    add_to_sclist(MMAIN, "M-&", 0, show_curses_version as FuncPtr, 0);
     #[cfg(feature = "tiny")]
     {
         add_to_sclist(
@@ -3963,324 +3734,263 @@ pub fn shortcut_init() {
             "^L",
             0,
             full_refresh as FuncPtr,
-            0,
         );
     }
+    add_to_sclist(MMOST | MBROWSER, "Enter", KEY_ENTER, do_enter as FuncPtr);
+    add_to_sclist(MMOST, "Tab", '\t' as i32, do_tab as FuncPtr);
+    add_to_sclist(
+        MMOST,
+        "Sh-Del",
+        SHIFT_DELETE as i32,
+        do_backspace as FuncPtr,
+    );
+    add_to_sclist(MMAIN, "Ins", KEY_IC, do_insertfile as FuncPtr);
+    add_to_sclist(MMAIN, "^_", 0, do_gotolinecolumn as FuncPtr);
+    add_to_sclist(MMOST, "M-Space", 0, to_prev_word as FuncPtr);
+    add_to_sclist(MMOST, "^Space", 0, to_next_word as FuncPtr);
+    add_to_sclist(MMAIN, "M-7", 0, to_prev_block as FuncPtr);
+    add_to_sclist(MMAIN, "M-8", 0, to_next_block as FuncPtr);
+    #[cfg(any(not(feature = "tiny"), feature = "help"))]
+    {
+        add_to_sclist(MMAIN | MHELP, "M--", 0, do_scroll_up as FuncPtr);
+        add_to_sclist(MMAIN | MHELP, "M-+", 0, do_scroll_down as FuncPtr);
+        add_to_sclist(MMAIN | MHELP, "M-_", 0, do_scroll_up as FuncPtr);
+        add_to_sclist(MMAIN | MHELP, "M-=", 0, do_scroll_down as FuncPtr);
+    }
 
-    // Toggles (not NANO_TINY)
     #[cfg(not(feature = "tiny"))]
     {
-        // Group of "Appearance" toggles.
-        add_to_sclist(MMAIN, "M-Z", 0, do_toggle as FuncPtr, ZERO as i32);
-        add_to_sclist(
-            (MMOST | MBROWSER | MYESNO) & !MFINDINHELP,
-            "M-X",
-            0,
-            do_toggle as FuncPtr,
-            NO_HELP as i32,
-        );
-        add_to_sclist(MMAIN, "M-C", 0, do_toggle as FuncPtr, CONSTANT_SHOW as i32);
-        add_to_sclist(MMAIN, "M-S", 0, do_toggle as FuncPtr, SOFTWRAP as i32);
-        add_to_sclist(MMAIN, "M-$", 0, do_toggle as FuncPtr, SOFTWRAP as i32);
+        // Grouplet of four "Interface" toggles.
+        add_toggle("M-Z", ZERO);
+        add_toggle("M-X", NO_HELP);
+        add_toggle("M-C", CONSTANT_SHOW);
         #[cfg(feature = "linenumbers")]
         {
-            add_to_sclist(MMAIN, "M-N", 0, do_toggle as FuncPtr, LINE_NUMBERS as i32);
-            add_to_sclist(MMAIN, "M-#", 0, do_toggle as FuncPtr, LINE_NUMBERS as i32);
+            add_toggle("M-N", LINE_NUMBERS);
+            add_toggle("M-#", LINE_NUMBERS);
         }
-        add_to_sclist(
-            MMAIN,
-            "M-P",
-            0,
-            do_toggle as FuncPtr,
-            WHITESPACE_DISPLAY as i32,
-        );
+        // Grouplet of three "Appearance" toggles.
+        add_toggle("M-P", WHITESPACE_DISPLAY);
         #[cfg(feature = "color")]
         {
-            add_to_sclist(MMAIN, "M-Y", 0, do_toggle as FuncPtr, NO_SYNTAX as i32);
+            add_toggle("M-Y", NO_SYNTAX);
         }
-
-        // Group of "Behavior" toggles.
-        add_to_sclist(MMAIN, "M-H", 0, do_toggle as FuncPtr, SMART_HOME as i32);
-        add_to_sclist(MMAIN, "M-I", 0, do_toggle as FuncPtr, AUTOINDENT as i32);
-        add_to_sclist(
-            MMAIN,
-            "M-K",
-            0,
-            do_toggle as FuncPtr,
-            CUT_FROM_CURSOR as i32,
-        );
+        add_toggle("M-S", SOFTWRAP);
+        add_toggle("M-$", SOFTWRAP);
         #[cfg(feature = "wrapping")]
         {
-            add_to_sclist(
-                MMAIN,
-                "M-L",
-                0,
-                do_toggle as FuncPtr,
-                BREAK_LONG_LINES as i32,
-            );
+            // Grouplet of three "Behavior" toggles.
+            add_toggle("M-L", BREAK_LONG_LINES);
         }
-        add_to_sclist(MMAIN, "M-O", 0, do_toggle as FuncPtr, TABS_TO_SPACES as i32);
+        add_toggle("M-O", TABS_TO_SPACES);
+        add_toggle("M-I", AUTOINDENT);
+        // Grouplet of three "Effect" toggles.
+        add_toggle("M-H", SMART_HOME);
+        add_toggle("M-K", CUT_FROM_CURSOR);
         #[cfg(feature = "mouse")]
         {
-            add_to_sclist(MMAIN, "M-M", 0, do_toggle as FuncPtr, USE_MOUSE as i32);
+            add_toggle("M-M", USE_MOUSE);
         }
-    } // !NANO_TINY
+    }
 
-    add_to_sclist((MMOST & !MMAIN) | MYESNO, "^C", 0, do_cancel as FuncPtr, 0);
-
-    add_to_sclist(MWHEREIS | MREPLACE, "M-C", 0, case_sens_void as FuncPtr, 0);
-    add_to_sclist(MWHEREIS | MREPLACE, "M-R", 0, regexp_void as FuncPtr, 0);
-    add_to_sclist(MWHEREIS | MREPLACE, "M-B", 0, backwards_void as FuncPtr, 0);
-    add_to_sclist(MWHEREIS | MREPLACE, "^R", 0, flip_replace as FuncPtr, 0);
-    add_to_sclist(MWHEREIS | MGOTOLINE, "^T", 0, flip_goto as FuncPtr, 0);
-
+    add_to_sclist(MWHEREIS | MREPLACE, "M-C", 0, case_sens_void as FuncPtr);
+    add_to_sclist(MWHEREIS | MREPLACE, "M-R", 0, regexp_void as FuncPtr);
+    add_to_sclist(MWHEREIS | MREPLACE, "M-B", 0, backwards_void as FuncPtr);
+    add_to_sclist(MWHEREIS | MREPLACE, "^R", 0, flip_replace as FuncPtr);
+    // Add this blind keystroke for long-time users.
+    add_to_sclist(MWHEREIS | MGOTOLINE, "^T", 0, flip_goto as FuncPtr);
     #[cfg(feature = "histories")]
     {
-        add_to_sclist(
-            MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-            "^P",
-            0,
-            get_older_item as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-            "^N",
-            0,
-            get_newer_item as FuncPtr,
-            0,
-        );
-        #[cfg(feature = "utf8")]
-        if use_utf8 {
+        if arrows {
             add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-                "▴",
+                MENUS_WITH_OLDER_NEWER,
+                "\u{25b4}",
                 KEY_UP,
                 get_older_item as FuncPtr,
-                0,
             );
             add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-                "▾",
+                MENUS_WITH_OLDER_NEWER,
+                "\u{25be}",
                 KEY_DOWN,
                 get_newer_item as FuncPtr,
-                0,
             );
         } else {
             add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
+                MENUS_WITH_OLDER_NEWER,
                 "Up",
                 KEY_UP,
                 get_older_item as FuncPtr,
-                0,
             );
             add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
+                MENUS_WITH_OLDER_NEWER,
                 "Down",
                 KEY_DOWN,
                 get_newer_item as FuncPtr,
-                0,
-            );
-        }
-        #[cfg(not(feature = "utf8"))]
-        {
-            add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-                "Up",
-                KEY_UP,
-                get_older_item as FuncPtr,
-                0,
-            );
-            add_to_sclist(
-                MWHEREIS | MREPLACE | MREPLACEWITH | MWHEREISFILE | MFINDINHELP | MEXECUTE,
-                "Down",
-                KEY_DOWN,
-                get_newer_item as FuncPtr,
-                0,
             );
         }
     }
-
     #[cfg(feature = "justify")]
     {
-        add_to_sclist(MGOTOLINE, "^W", 0, to_para_begin as FuncPtr, 0);
-        add_to_sclist(MGOTOLINE, "^O", 0, to_para_end as FuncPtr, 0);
+        add_to_sclist(MGOTOLINE, "^W", 0, to_para_begin as FuncPtr);
+        add_to_sclist(MGOTOLINE, "^O", 0, to_para_end as FuncPtr);
     }
+    // Some people are used to having these keystrokes in the Search menu.
     add_to_sclist(
         MGOTOLINE | MWHEREIS | MFINDINHELP,
         "^Y",
         0,
         to_first_line as FuncPtr,
-        0,
     );
     add_to_sclist(
         MGOTOLINE | MWHEREIS | MFINDINHELP,
         "^V",
         0,
         to_last_line as FuncPtr,
-        0,
     );
-
     #[cfg(feature = "browser")]
     {
-        add_to_sclist(MWHEREISFILE, "^Y", 0, to_first_file as FuncPtr, 0);
-        add_to_sclist(MWHEREISFILE, "^V", 0, to_last_file as FuncPtr, 0);
-        add_to_sclist(
-            MBROWSER | MWHEREISFILE,
-            "M-\\",
-            0,
-            to_first_file as FuncPtr,
-            0,
-        );
-        add_to_sclist(
-            MBROWSER | MWHEREISFILE,
-            "M-/",
-            0,
-            to_last_file as FuncPtr,
-            0,
-        );
-        add_to_sclist(MBROWSER, "Home", KEY_HOME, to_first_file as FuncPtr, 0);
-        add_to_sclist(MBROWSER, "End", KEY_END, to_last_file as FuncPtr, 0);
+        add_to_sclist(MWHEREISFILE, "^Y", 0, to_first_file as FuncPtr);
+        add_to_sclist(MWHEREISFILE, "^V", 0, to_last_file as FuncPtr);
+        add_to_sclist(MBROWSER | MWHEREISFILE, "M-\\", 0, to_first_file as FuncPtr);
+        add_to_sclist(MBROWSER | MWHEREISFILE, "M-/", 0, to_last_file as FuncPtr);
+        add_to_sclist(MBROWSER, "Home", KEY_HOME, to_first_file as FuncPtr);
+        add_to_sclist(MBROWSER, "End", KEY_END, to_last_file as FuncPtr);
         add_to_sclist(
             MBROWSER,
             "^Home",
             CONTROL_HOME as i32,
             to_first_file as FuncPtr,
-            0,
         );
         add_to_sclist(
             MBROWSER,
             "^End",
             CONTROL_END as i32,
             to_last_file as FuncPtr,
-            0,
         );
-        #[cfg(target_os = "linux")]
-        {
-            if on_a_vt_now {
-                add_to_sclist(MBROWSER, "^-", 0, goto_dir as FuncPtr, 0);
-            } else {
-                add_to_sclist(MBROWSER, "^/", 0, goto_dir as FuncPtr, 0);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            add_to_sclist(MBROWSER, "^/", 0, goto_dir as FuncPtr, 0);
-        }
-        add_to_sclist(MBROWSER, "M-G", 0, goto_dir as FuncPtr, 0);
-        add_to_sclist(MBROWSER, "^_", 0, goto_dir as FuncPtr, 0);
+        add_to_sclist(MBROWSER, slash_or_dash, 0, goto_dir as FuncPtr);
+        add_to_sclist(MBROWSER, "M-G", 0, goto_dir as FuncPtr);
+        add_to_sclist(MBROWSER, "^_", 0, goto_dir as FuncPtr);
     }
-
-    let preserve4 = with_state(|s| (s.flags[flag_index(PRESERVE)] & flag_mask(PRESERVE)) != 0);
-    if !preserve4 {
-        add_to_sclist(MWRITEFILE, "^Q", 0, discard_buffer as FuncPtr, 0);
+    #[cfg(any(feature = "browser", feature = "help"))]
+    {
+        add_to_sclist(MBROWSER | MHELP, "^C", 0, do_exit as FuncPtr);
+        add_to_sclist(
+            MBROWSER | MHELP,
+            "Bsp",
+            KEY_BACKSPACE,
+            do_page_up as FuncPtr,
+        );
+        add_to_sclist(
+            MBROWSER | MHELP,
+            "Sh-Del",
+            SHIFT_DELETE as i32,
+            do_page_up as FuncPtr,
+        );
+        add_to_sclist(MBROWSER | MHELP, "Space", 0x20, do_page_down as FuncPtr);
     }
-
+    if !ISSET!(PRESERVE) {
+        add_to_sclist(MWRITEFILE, "^Q", 0, discard_buffer as FuncPtr);
+    }
     #[cfg(not(feature = "tiny"))]
     {
-        add_to_sclist(MWRITEFILE, "M-D", 0, dos_format as FuncPtr, 0);
-        add_to_sclist(MWRITEFILE, "M-M", 0, mac_format as FuncPtr, 0);
-        if !is_restricted && !is_view_mode {
-            add_to_sclist(MWRITEFILE, "M-B", 0, back_it_up as FuncPtr, 0);
-            add_to_sclist(MWRITEFILE, "M-A", 0, append_it as FuncPtr, 0);
-            add_to_sclist(MWRITEFILE, "M-P", 0, prepend_it as FuncPtr, 0);
-            add_to_sclist(MINSERTFILE | MEXECUTE, "^X", 0, flip_execute as FuncPtr, 0);
+        add_to_sclist(MWRITEFILE, "M-D", 0, dos_format as FuncPtr);
+        // Only when not in restricted mode, allow making backups, appending, prepending, and executing a command.
+        if !ISSET!(RESTRICTED) && !ISSET!(VIEW_MODE) {
+            add_to_sclist(MWRITEFILE, "M-B", 0, back_it_up as FuncPtr);
+            add_to_sclist(MWRITEFILE, "M-A", 0, append_it as FuncPtr);
+            add_to_sclist(MWRITEFILE, "M-P", 0, prepend_it as FuncPtr);
+            add_to_sclist(MINSERTFILE | MEXECUTE, "^X", 0, flip_execute as FuncPtr);
         }
-        add_to_sclist(MINSERTFILE, "M-N", 0, flip_convert as FuncPtr, 0);
+        add_to_sclist(MINSERTFILE, "M-N", 0, flip_convert as FuncPtr);
     }
-
     #[cfg(feature = "multibuffer")]
     {
-        if !is_restricted && !is_view_mode {
-            add_to_sclist(
-                MINSERTFILE | MEXECUTE,
-                "M-F",
-                0,
-                flip_newbuffer as FuncPtr,
-                0,
-            );
+        if !ISSET!(RESTRICTED) && !ISSET!(VIEW_MODE) {
+            add_to_sclist(MINSERTFILE | MEXECUTE, "M-F", 0, flip_newbuffer as FuncPtr);
             #[cfg(not(feature = "tiny"))]
             {
-                add_to_sclist(MEXECUTE, "M-\\", 0, flip_pipe as FuncPtr, 0);
+                add_to_sclist(MEXECUTE, "M-\\", 0, flip_pipe as FuncPtr);
             }
         }
     }
-
-    add_to_sclist(MBROWSER | MHELP, "^C", 0, do_exit as FuncPtr, 0);
-
-    #[cfg(feature = "browser")]
+    #[cfg(all(feature = "speller", not(feature = "tiny")))]
     {
-        if !is_restricted {
-            add_to_sclist(MWRITEFILE | MINSERTFILE, "^T", 0, to_files as FuncPtr, 0);
+        if !ISSET!(PRESERVE) {
+            add_to_sclist(MEXECUTE, "^S", 0, do_spell as FuncPtr);
         }
-        add_to_sclist(MBROWSER, "^T", 0, do_exit as FuncPtr, 0);
+        add_to_sclist(MEXECUTE, "^T", 0, do_spell as FuncPtr);
     }
-
-    #[cfg(feature = "help")]
-    {
-        add_to_sclist(MHELP, "^G", 0, do_exit as FuncPtr, 0);
-        add_to_sclist(MHELP, "F1", key_f(1), do_exit as FuncPtr, 0);
-        add_to_sclist(MHELP, "Home", KEY_HOME, to_first_line as FuncPtr, 0);
-        add_to_sclist(MHELP, "End", KEY_END, to_last_line as FuncPtr, 0);
-    }
-
     #[cfg(feature = "linter")]
     {
-        add_to_sclist(MLINTER, "^X", 0, do_cancel as FuncPtr, 0);
+        add_to_sclist(MEXECUTE, "^Y", 0, do_linter as FuncPtr);
     }
-
-    add_to_sclist(MMOST & !MFINDINHELP, "F1", key_f(1), do_help as FuncPtr, 0);
-    add_to_sclist(
-        MMAIN | MBROWSER | MHELP,
-        "F2",
-        key_f(2),
-        do_exit as FuncPtr,
-        0,
-    );
-    add_to_sclist(MMAIN, "F3", key_f(3), do_writeout as FuncPtr, 0);
+    #[cfg(feature = "formatter")]
+    {
+        add_to_sclist(MEXECUTE, "^O", 0, do_formatter as FuncPtr);
+    }
+    #[cfg(not(feature = "tiny"))]
+    {
+        add_to_sclist(MEXECUTE, "^V", 0, cut_till_eof as FuncPtr);
+        add_to_sclist(MEXECUTE, "^Z", 0, do_suspend as FuncPtr);
+    }
+    #[cfg(feature = "browser")]
+    {
+        // Only when not in restricted mode, allow entering the file browser.
+        if !ISSET!(RESTRICTED) {
+            add_to_sclist(MWRITEFILE | MINSERTFILE, "^T", 0, to_files as FuncPtr);
+        }
+        // Allow exiting the file browser with the same key as used for entry.
+        add_to_sclist(MBROWSER, "^T", 0, do_exit as FuncPtr);
+    }
+    #[cfg(feature = "help")]
+    {
+        // Allow exiting the help viewer with the same keys as used for entry.
+        add_to_sclist(MHELP, "^G", 0, do_exit as FuncPtr);
+        add_to_sclist(MHELP, "F1", key_f(1), do_exit as FuncPtr);
+        add_to_sclist(MHELP, "Home", KEY_HOME, to_first_line as FuncPtr);
+        add_to_sclist(MHELP, "End", KEY_END, to_last_line as FuncPtr);
+    }
+    #[cfg(feature = "linter")]
+    {
+        add_to_sclist(MLINTER, "^X", 0, do_cancel as FuncPtr);
+    }
+    add_to_sclist(MMOST & !MFINDINHELP, "F1", key_f(1), do_help as FuncPtr);
+    add_to_sclist(MMAIN | MBROWSER | MHELP, "F2", key_f(2), do_exit as FuncPtr);
+    add_to_sclist(MMAIN, "F3", key_f(3), do_writeout as FuncPtr);
     #[cfg(feature = "justify")]
     {
-        add_to_sclist(MMAIN, "F4", key_f(4), do_justify as FuncPtr, 0);
+        add_to_sclist(MMAIN, "F4", key_f(4), do_justify as FuncPtr);
     }
-    add_to_sclist(MMAIN, "F5", key_f(5), do_insertfile as FuncPtr, 0);
+    add_to_sclist(MMAIN, "F5", key_f(5), do_insertfile as FuncPtr);
     add_to_sclist(
         MMAIN | MBROWSER | MHELP,
         "F6",
         key_f(6),
         do_search_forward as FuncPtr,
-        0,
     );
     add_to_sclist(
         MMAIN | MBROWSER | MHELP | MLINTER,
         "F7",
         key_f(7),
         do_page_up as FuncPtr,
-        0,
     );
     add_to_sclist(
         MMAIN | MBROWSER | MHELP | MLINTER,
         "F8",
         key_f(8),
         do_page_down as FuncPtr,
-        0,
     );
-    add_to_sclist(MMOST, "F9", key_f(9), cut_text as FuncPtr, 0);
-    add_to_sclist(MMOST, "F10", key_f(10), paste_text as FuncPtr, 0);
-    add_to_sclist(
-        MMAIN,
-        "F11",
-        key_f(11),
-        report_cursor_position as FuncPtr,
-        0,
-    );
+    add_to_sclist(MMOST, "F9", key_f(9), cut_text as FuncPtr);
+    add_to_sclist(MMOST, "F10", key_f(10), paste_text as FuncPtr);
+    add_to_sclist(MMAIN, "F11", key_f(11), report_cursor_position as FuncPtr);
     #[cfg(feature = "speller")]
     {
-        add_to_sclist(MMAIN, "F12", key_f(12), do_spell as FuncPtr, 0);
+        add_to_sclist(MMAIN, "F12", key_f(12), do_spell as FuncPtr);
     }
-
-    // #if defined(ENABLE_EXTRA) && defined(NCURSES_VERSION_PATCH)
-    // show_curses_version binding omitted — no "extra" feature in Cargo.toml
-
+    #[cfg(feature = "extra")]
+    {
+        add_to_sclist(MMAIN, "M-&", 0, show_curses_version as FuncPtr);
+    }
     #[cfg(not(feature = "tiny"))]
     {
         add_to_sclist(
@@ -4288,19 +3998,17 @@ pub fn shortcut_init() {
             "",
             KEY_CANCEL,
             do_cancel as FuncPtr,
-            0,
         );
-        add_to_sclist(MMAIN, "", KEY_CENTER as i32, do_center as FuncPtr, 0);
-        add_to_sclist(MMAIN, "", KEY_SIC, do_insertfile as FuncPtr, 0);
+        add_to_sclist(MMAIN, "", KEY_CENTER as i32, do_center as FuncPtr);
+        add_to_sclist(MMAIN, "", KEY_SIC, do_insertfile as FuncPtr);
         add_to_sclist(
             MMAIN,
             "",
             START_OF_PASTE as i32,
             suck_up_input_and_paste_it as FuncPtr,
-            0,
         );
-        add_to_sclist(MMOST, "", START_OF_PASTE as i32, do_nothing as FuncPtr, 0);
-        add_to_sclist(MMOST, "", END_OF_PASTE as i32, do_nothing as FuncPtr, 0);
+        add_to_sclist(MMOST, "", START_OF_PASTE as i32, do_nothing as FuncPtr);
+        add_to_sclist(MMOST, "", END_OF_PASTE as i32, do_nothing as FuncPtr);
     }
     #[cfg(feature = "tiny")]
     {
@@ -4309,8 +4017,8 @@ pub fn shortcut_init() {
             "",
             KEY_FRESH,
             full_refresh as FuncPtr,
-            0,
         );
     }
+    with_state_mut(|s| s.common_bindings = s.sclist.len() - varying);
 }
 // End of shortcut_init

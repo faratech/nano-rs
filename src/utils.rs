@@ -627,9 +627,31 @@ pub fn number_of_characters_in(lines: &[String], begin: usize, end: usize) -> us
     count.saturating_sub(1)
 }
 
+/// Drop the " (os error N)" that Rust adds to the system's description of an
+/// error, as the user has no use for it.
+pub fn without_error_number(message: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = " (os error ";
+    if let Some((before, after)) = message.split_once(START) {
+        let rest = after.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
+        if let Some(rest) = rest.strip_prefix(')') {
+            return format!("{before}{rest}").into();
+        }
+    }
+    message.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_number_of_a_system_error_is_not_shown() {
+        let error = std::io::Error::from_raw_os_error(2);
+        let shown = without_error_number(&format!("Error reading x: {error}.")).into_owned();
+        assert!(!shown.contains("os error"), "{shown:?}");
+        assert!(shown.starts_with("Error reading x: ") && shown.ends_with('.'));
+        assert_eq!(without_error_number("a (os error x)"), "a (os error x)");
+    }
 
     #[test]
     fn page_start_is_safe_for_zero_and_one_column_windows() {

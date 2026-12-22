@@ -12,6 +12,7 @@ use crate::definitions::*;
 use crate::global::{state, state_mut, with_state, with_state_mut};
 #[cfg(not(feature = "tiny"))]
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // Forward stubs for functions not yet ported to Rust.
@@ -594,6 +595,9 @@ pub fn do_delete() {
 // ---------------------------------------------------------------------------
 /* C: void do_backspace(void) */
 pub fn do_backspace() {
+    static GIVE_A_HINT: AtomicBool = AtomicBool::new(true);
+    let give_a_hint = GIVE_A_HINT.swap(false, Ordering::Relaxed);
+
     #[cfg(not(feature = "tiny"))]
     {
         let should_zap = with_state(|s| {
@@ -643,6 +647,8 @@ pub fn do_backspace() {
         if !is_filetop {
             do_left();
             expunge(UndoType::Back);
+        } else if give_a_hint && !with_state(|s| s.flag_isset(NO_HELP)) {
+            crate::winio::statusbar(crate::tr!("^F = Ctrl+F    M-F = Alt+F"));
         }
     }
 }

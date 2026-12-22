@@ -6,7 +6,7 @@ crates.io. The source archive used for vendoring has SHA-256
 records upstream Git commit `36d95b26a26e64b0f8c12edfe11f410a6d56a812`.
 The upstream MIT license remains in `LICENSE`.
 
-nano-rs carries four local fixes:
+nano-rs carries five local fixes:
 
 1. Unix bracketed-paste parsing emits `Event::PasteBytes(Vec<u8>)`, preserving
    the terminal payload exactly instead of passing it through
@@ -26,6 +26,9 @@ nano-rs carries four local fixes:
    paste is idle for two seconds or reaches EOF before its closing marker,
    `Event::PasteBytesIncomplete` recovers the received payload without marker
    bytes so applications can preserve it and warn the user.
+5. The Unix parser recognizes all `Esc O` sequences that GNU nano does: the
+   numeric keypad with NumLock off, Ctrl+arrow on rxvt, modified arrows on older
+   terminals, and F5 to F10 on the Mach console. It used to reject them.
 
 The parser and event-source regression tests live beside the patched code.
 

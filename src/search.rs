@@ -10,7 +10,6 @@
 use crate::definitions::*;
 use crate::global::{state, state_mut, with_state, with_state_mut};
 use crate::{ISSET, SET, TOGGLE, UNSET};
-use regex::bytes::RegexBuilder;
 
 // ---------------------------------------------------------------------------
 // Module-level state (static variables in C)
@@ -572,13 +571,7 @@ fn strstrwrapper<D: AsRef<[u8]> + ?Sized, N: AsRef<[u8]> + ?Sized>(
 pub fn regexp_init(regexp: &str) -> bool {
     let case_sensitive = ISSET!(CASE_SENSITIVE);
 
-    let result = RegexBuilder::new(regexp)
-        .case_insensitive(!case_sensitive)
-        .unicode(crate::chars::using_utf8())
-        .dot_matches_new_line(true)
-        .build();
-
-    match result {
+    match crate::posix_regex::compile(regexp, !case_sensitive) {
         Ok(re) => {
             with_state_mut(|s| {
                 s.search_regexp = Some(re);

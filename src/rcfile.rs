@@ -19,7 +19,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
 #[cfg(feature = "color")]
-use regex::bytes::{Regex, RegexBuilder};
+use regex::bytes::Regex;
 
 // ---------------------------------------------------------------------------
 // Module-level statics (thread_local replacements for C file-scope statics)
@@ -30,6 +30,8 @@ thread_local! {
     static LINENO: RefCell<usize> = RefCell::new(0);
     /// The path to the rcfile being parsed (C: static char *nanorc).
     static NANORC: RefCell<Option<String>> = RefCell::new(None);
+    /// Whether a `bind` command was encountered.
+    static SEEN_BIND_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether we are allowed to add to the last syntax (C: static bool opensyntax).
     #[cfg(feature = "color")]
     static OPENSYNTAX: RefCell<bool> = RefCell::new(false);
@@ -91,7 +93,7 @@ pub const RCFILE_NAME: &str = "nanorc";
 
 // ncurses attribute bit constants (matching winio.rs local values)
 pub const A_NORMAL: i32 = 0;
-pub const A_BOLD: i32 = 0x0200_0000;
+use crate::global::A_BOLD;
 pub const A_ITALIC: i32 = 0x0008_0000;
 
 // Terminal color indices (matching ncurses COLOR_* constants)
@@ -188,6 +190,10 @@ static RCOPTS: &[RcOpt] = &[
         name: "magic",
         flag: USE_MAGIC,
     },
+    RcOpt {
+        name: "modernbindings",
+        flag: MODERN_BINDINGS,
+    },
     #[cfg(feature = "mouse")]
     RcOpt {
         name: "mouse",
@@ -195,8 +201,13 @@ static RCOPTS: &[RcOpt] = &[
     },
     #[cfg(feature = "multibuffer")]
     RcOpt {
-        name: "multibuffer",
-        flag: MULTIBUFFER,
+        name: "multibuffer", // Deprecated; remove in 2031.
+        flag: NEW_BUFFER,
+    },
+    #[cfg(feature = "multibuffer")]
+    RcOpt {
+        name: "newbuffer",
+        flag: NEW_BUFFER,
     },
     RcOpt {
         name: "nohelp",
@@ -424,6 +435,11 @@ static RCOPTS: &[RcOpt] = &[
     // Color interface options:
     #[cfg(feature = "color")]
     RcOpt {
+        name: "arrowcolor",
+        flag: 0,
+    },
+    #[cfg(feature = "color")]
+    RcOpt {
         name: "titlecolor",
         flag: 0,
     },
@@ -549,6 +565,7 @@ pub fn display_rcfile_errors() {
 /* C: void jot_error(const char *msg, ...) */
 /// Record a parse error.  Uses the current LINENO/NANORC globals.
 pub fn jot_error(msg: &str) {
+    let msg: &str = &crate::utils::without_error_number(msg);
     // If startup_problem not yet set, set it
     #[cfg(any(feature = "nanorc", feature = "histories"))]
     with_state_mut(|s| {
@@ -814,8 +831,6 @@ pub fn strtosc(input: &str) -> Option<KeyStruct> {
         #[cfg(not(feature = "tiny"))]
         "dosformat" => Some(dos_format as FuncPtr),
         #[cfg(not(feature = "tiny"))]
-        "macformat" => Some(mac_format as FuncPtr),
-        #[cfg(not(feature = "tiny"))]
         "append" => Some(append_it as FuncPtr),
         #[cfg(not(feature = "tiny"))]
         "prepend" => Some(prepend_it as FuncPtr),
@@ -955,7 +970,7 @@ pub fn is_good_file(file: &str) -> bool {
     // Must not be directory or device
     if let Ok(meta) = fs::metadata(file) {
         if meta.is_dir() {
-            jot_error(&format!("\"{}\" is a directory", file));
+            jot_error(&format!("'{}' is a directory", file));
             return false;
         }
         // Block/char device check via file type bits
@@ -964,7 +979,7 @@ pub fn is_good_file(file: &str) -> bool {
             use std::os::unix::fs::FileTypeExt;
             let ft = meta.file_type();
             if ft.is_char_device() || ft.is_block_device() {
-                jot_error(&format!("\"{}\" is a device file", file));
+                jot_error(&format!("'{}' is a device file", file));
                 return false;
             }
         }
@@ -1119,7 +1134,7 @@ fn parse_combination(combotext: &str) -> Option<(i16, i16, i32)> {
         Some(pos) => (&s[..pos], Some(&s[pos + 1..])),
     };
 
-    let fg = if !fg_str.is_empty() {
+    let fg = if !fg_str.is_empty() || bg_str.is_none() {
         let (color, vivid, thick) = color_to_short(fg_str);
         if color == BAD_COLOR {
             return None;
@@ -1172,134 +1187,10 @@ fn set_interface_color(element: usize, combotext: &str) {
 // compile — compile a regex
 // ---------------------------------------------------------------------------
 
-/// Translate POSIX-ERE quirks into syntax the `regex` crate accepts.  nano's
-/// syntax files (and POSIX `regcomp`) differ from the Rust regex engine in a few
-/// ways that this bridges:
-///   * a `]` that is the FIRST member of a bracket expression (`[]abc]`,
-///     `[^]abc]`) is a literal `]`, and a bare `[` inside a class is a literal
-///     `[` — the regex crate would instead close the class or start a nested one
-///     (breaking `[^][]`);
-///   * inside a bracket expression `\` is a LITERAL backslash, not an escape
-///     (so `[^'\]` / `[^\]` keep their meaning instead of swallowing the class);
-///   * an UNMATCHED `)` is a literal `)` in POSIX/GNU (the regex crate errors).
-/// POSIX classes (`[:name:]`, `[.coll.]`, `[=equiv=]`) pass through unchanged.
-#[cfg(feature = "color")]
-fn posix_bracket_fixup(re: &str) -> String {
-    let chars: Vec<char> = re.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(re.len() + 4);
-    let mut i = 0;
-    // Group-nesting depth, so an unmatched ')' can be escaped to a literal.
-    let mut depth: i32 = 0;
-    while i < n {
-        let c = chars[i];
-        if c == '\\' {
-            // Copy an escape pair verbatim.
-            out.push('\\');
-            i += 1;
-            if i < n {
-                out.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if c == '[' {
-            // Enter a bracket expression.
-            out.push('[');
-            i += 1;
-            if i < n && chars[i] == '^' {
-                out.push('^');
-                i += 1;
-            }
-            // A ']' as the first member is a literal ']' in POSIX.
-            if i < n && chars[i] == ']' {
-                out.push_str("\\]");
-                i += 1;
-            }
-            // Copy members until the real closing ']'.
-            while i < n && chars[i] != ']' {
-                if chars[i] == '['
-                    && i + 1 < n
-                    && (chars[i + 1] == ':' || chars[i + 1] == '.' || chars[i + 1] == '=')
-                {
-                    // POSIX class/collating/equivalence element: copy through to ":]" etc.
-                    let kind = chars[i + 1];
-                    out.push('[');
-                    out.push(kind);
-                    i += 2;
-                    while i + 1 < n && !(chars[i] == kind && chars[i + 1] == ']') {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                    if i + 1 < n {
-                        out.push(kind);
-                        out.push(']');
-                        i += 2;
-                    }
-                    continue;
-                }
-                if chars[i] == '[' {
-                    // A bare '[' inside a class is a literal '[' in POSIX.
-                    out.push_str("\\[");
-                    i += 1;
-                    continue;
-                }
-                if chars[i] == '\\' {
-                    // POSIX bracket expressions have NO escapes: '\' is a LITERAL
-                    // backslash.  Emit it doubled so the regex crate reads a literal
-                    // (and so it cannot "escape" a following ']' and swallow the
-                    // rest of the pattern — e.g. c.nanorc's `[^'\]` and `[^\]`).
-                    out.push_str("\\\\");
-                    i += 1;
-                    continue;
-                }
-                out.push(chars[i]);
-                i += 1;
-            }
-            if i < n && chars[i] == ']' {
-                out.push(']');
-                i += 1;
-            }
-            continue;
-        }
-        if c == '(' {
-            depth += 1;
-            out.push('(');
-            i += 1;
-            continue;
-        }
-        if c == ')' {
-            if depth > 0 {
-                depth -= 1;
-                out.push(')');
-            } else {
-                // Unmatched ')' is a literal in POSIX/GNU; escape it for the regex crate.
-                out.push_str("\\)");
-            }
-            i += 1;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
 /* C: bool compile(const char *expression, int rex_flags, regex_t **packed) */
 #[cfg(feature = "color")]
 fn compile(expression: &str, case_insensitive: bool) -> Option<Regex> {
-    // nano's syntax files are POSIX ERE; bridge the bracket-expression differences
-    // before handing the pattern to the (non-POSIX) `regex` crate.
-    let pattern = posix_bracket_fixup(expression);
-    let result = RegexBuilder::new(&pattern)
-        .case_insensitive(case_insensitive)
-        .unicode(crate::chars::using_utf8())
-        // An LF inside LineData represents an embedded NUL, not a physical
-        // line boundary.  POSIX regexec() sees that byte as part of the line,
-        // so a syntax rule's dot must be able to match it too.
-        .dot_matches_new_line(true)
-        .build();
-    match result {
+    match crate::posix_regex::compile(expression, case_insensitive) {
         Ok(r) => Some(r),
         Err(e) => {
             jot_error(&format!("Bad regex \"{}\": {}", expression, e));
@@ -1377,10 +1268,7 @@ fn grab_and_store_build(
     while !remaining.is_empty() {
         // Each regex string must start with '"'
         if !remaining.starts_with('"') {
-            jot_error(&format!(
-                "Regex strings for '{}' must begin with a \" character",
-                kind
-            ));
+            jot_error("Regex strings must begin and end with a \" character");
             return Some(head);
         }
         remaining = &remaining[1..]; // skip opening '"'
@@ -1401,10 +1289,6 @@ fn grab_and_store_build(
                             tail = &mut node.next;
                         }
                     }
-                }
-                if !remaining.is_empty() && !remaining.starts_with('"') {
-                    jot_error(&format!("Unexpected text after '{}' regex", kind));
-                    return Some(head);
                 }
             }
         }
@@ -1792,7 +1676,8 @@ pub fn parse_binding(ptr: &str, dobind: bool) {
             None => return,
             Some((f, a, q)) => (f, a, q),
         };
-        if f.is_empty() {
+        // An empty string is fine: it makes the key do nothing.
+        if f.is_empty() && !was_quoted {
             jot_error("Must specify a function to bind the key to");
             return;
         }
@@ -1928,25 +1813,7 @@ pub fn parse_binding(ptr: &str, dobind: bool) {
     sc.keystr = leaked;
     sc.keycode = keycode;
 
-    // For toggles, find and copy the ordinal sequence number
-    #[cfg(not(feature = "tiny"))]
-    {
-        if sc.func == Some(do_toggle as FuncPtr) {
-            let toggle_val = sc.toggle;
-            let ordinal = with_state(|s| {
-                for existing in &s.sclist {
-                    if existing.func == Some(do_toggle as FuncPtr) && existing.toggle == toggle_val
-                    {
-                        return existing.ordinal;
-                    }
-                }
-                0
-            });
-            sc.ordinal = ordinal;
-        } else {
-            sc.ordinal = 0;
-        }
-    }
+    SEEN_BIND_COMMAND.set(true);
 
     // Add the new shortcut at the START of the list (user binds override built-ins)
     with_state_mut(|s| {
@@ -2116,7 +1983,7 @@ pub fn parse_one_include(file: &str, full_parse: bool) {
             set_lineno(lineno);
             let (keyword, therest) = parse_next_word(&data);
             if !parse_syntax_commands(keyword, therest) {
-                jot_error(&format!("Command \"{}\" not understood", keyword));
+                jot_error(&format!("Command '{}' not understood", keyword));
             }
         }
 
@@ -2428,7 +2295,7 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
             {
                 if intros_only {
                     jot_error(&format!(
-                        "Command \"{}\" not allowed in included file",
+                        "Command '{}' not allowed in included file",
                         keyword
                     ));
                 } else {
@@ -2474,7 +2341,7 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
                     #[cfg(feature = "nanorc")]
                     parse_binding(rest_after_kw, false);
                 } else if intros_only {
-                    jot_error(&format!("Command \"{}\" not understood", keyword));
+                    jot_error(&format!("Command '{}' not understood", keyword));
                 }
             }
 
@@ -2496,7 +2363,7 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
                 #[cfg(feature = "nanorc")]
                 parse_binding(rest_after_kw, false);
             } else if intros_only {
-                jot_error(&format!("Command \"{}\" not understood", keyword));
+                jot_error(&format!("Command '{}' not understood", keyword));
             }
         }
 
@@ -2524,6 +2391,25 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
 
         // If the option has a flag, set or unset it
         if opt.flag != 0 {
+            #[cfg(feature = "nanorc")]
+            if opt.flag == MODERN_BINDINGS {
+                if SEEN_BIND_COMMAND.get() {
+                    jot_error(&format!(
+                        "Put '{} {}' before first 'bind' command",
+                        keyword, option
+                    ));
+                }
+                let (wanted, possible) = with_state(|s| {
+                    let active = s.flag_isset(MODERN_BINDINGS);
+                    // When --modernbindings was given, there is nothing to go back to.
+                    let possible = !active || !s.classic_bindings.is_empty();
+                    (set == 1, active != (set == 1) && possible)
+                });
+                if possible {
+                    crate::global::switch_to_modern_bindings(wanted);
+                }
+                continue;
+            }
             if set == 1 {
                 SET!(opt.flag);
             } else {
@@ -2534,12 +2420,12 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
 
         // Options that take arguments cannot be unset
         if set == -1 {
-            jot_error(&format!("Cannot unset option \"{}\"", option));
+            jot_error(&format!("Cannot unset option '{}'", option));
             continue;
         }
 
         if rest_after_opt.is_empty() {
-            jot_error(&format!("Option \"{}\" requires an argument", option));
+            jot_error(&format!("Option '{}' requires an argument", option));
             continue;
         }
 
@@ -2558,6 +2444,7 @@ pub fn parse_rcfile<R: BufRead>(mut reader: R, just_syntax: bool, intros_only: b
             "titlecolor" => set_interface_color(TITLE_BAR, argument),
             "numbercolor" => set_interface_color(LINE_NUMBER, argument),
             "stripecolor" => set_interface_color(GUIDE_STRIPE, argument),
+            "arrowcolor" => set_interface_color(SIDE_ARROW, argument),
             "scrollercolor" => set_interface_color(SCROLL_BAR, argument),
             "selectedcolor" => set_interface_color(SELECTED_TEXT, argument),
             "spotlightcolor" => set_interface_color(SPOTLIGHTED, argument),

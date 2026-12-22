@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import select
 import signal
 import sys
@@ -104,6 +105,18 @@ def expect_saved_copy(content: bytes) -> Callable[[Run], str | None]:
     return check
 
 
+def expect_shown(*texts: bytes) -> Callable[[Run], str | None]:
+    """Check that the texts appeared, and that the file has the expected content."""
+
+    def check(run: Run) -> str | None:
+        for text in texts:
+            if text not in run.session.transcript:
+                return f"never showed {text!r}"
+        return None
+
+    return check
+
+
 def tilde_name(target: Path) -> bytes:
     """Name the file by way of the home directory; for root, nano ignores $HOME."""
     home = Path("~root").expanduser() if os.geteuid() == 0 else target.parent.parent / "home"
@@ -183,13 +196,59 @@ def scenarios() -> list[Scenario]:
             b"Xhello\n\nab\n",
         ),
         Scenario(
+            "bold-interface-without-colour",
+            b"one\n",
+            [b"x", SAVE],
+            b"xone\n",
+            args=["-I", "--boldtext"],
+            # Each has its own way of writing the same attribute.
+            check=lambda run: (
+                None
+                if re.search(rb"\x1b\[(0;)?1m", run.session.transcript)
+                else "nothing was bold"
+            ),
+        ),
+        Scenario(
+            "string-bind-that-is-empty",
+            b"one\ntwo\n",
+            [b"\x0b", b"x", SAVE],
+            b"xone\ntwo\n",
+            args=[],
+            rcfile='bind ^K "" main\n',
+        ),
+        Scenario(
+            "shifted-function-key",
+            b"one\n",
+            [b"\x1b[24;2~", SAVE],
+            b"one\n",
+            check=expect_shown(b"Unbound key: F24"),
+        ),
+        Scenario(
+            "search-for-a-bracket-expression",
+            b"a\nb]\nx\n",
+            [b"\x06\x1br[]x]\r", b"!", SAVE],
+            b"a\nb!]\nx\n",
+        ),
+        Scenario(
+            "search-with-a-bad-expression",
+            b"one\n",
+            [b"\x06\x1br[a\r", SAVE],
+            b"one\n",
+            check=expect_shown(b"Unmatched [, [^, [:, [., or [="),
+        ),
+        Scenario(
+            "message-after-filtering",
+            b"one\ntwo\n",
+            [b"\x14|tr a-z A-Z\r", SAVE],
+            b"ONE\nTWO\n",
+            check=expect_shown(b"Read 2 lines"),
+        ),
+        Scenario(
             "copy-from-cursor-repeatedly",
             b"one\ntwo\nthree\n",
             [RIGHT, COPY, COPY, COPY, COPY, b"X", SAVE],
-            b"one\ntwo\ntXhree\n",
+            b"one\ntwo\nXthree\n",
             args=["-I", "--cutfromcursor"],
-            # Only survival matters; where the cursor ends is checked elsewhere.
-            check=lambda run: None,
         ),
         Scenario(
             "copy-to-unterminated-last-line",
@@ -441,6 +500,107 @@ def scenarios() -> list[Scenario]:
             args=[],
             filename="file.c",
         ),
+        Scenario(
+            "modern-bindings",
+            b"one\ntwo\nthree\n",
+            [b"\x18\x16\x16", DOWN + b"\x03" + END + b"\x16\x1a", SAVE, b"\x11"],
+            b"one\none\ntwo\nthree\n",
+            args=[],
+            rcfile="set modernbindings\n",
+            alive_at_end=False,
+        ),
+        Scenario(
+            "modern-bindings-from-the-command-line",
+            b"one\ntwo\n",
+            [b"\x18\x16\x16", SAVE, b"\x11"],
+            b"one\none\ntwo\n",
+            args=["-I", "--modern"],
+            alive_at_end=False,
+        ),
+        Scenario(
+            "modern-bindings-switched-off-again",
+            b"one\ntwo\n",
+            [b"\x0b\x15\x15", SAVE],
+            b"one\none\ntwo\n",
+            args=[],
+            rcfile="set modernbindings\nunset modernbindings\n",
+        ),
+        Scenario(
+            "modern-bindings-after-a-bind-command",
+            b"one\n",
+            [b"\x11"],
+            args=[],
+            rcfile="bind ^T undo main\nset modernbindings\n",
+            check=expect_shown(b"Put 'set modernbindings' before first 'bind' command"),
+            alive_at_end=False,
+        ),
+        Scenario(
+            "read-into-a-new-buffer-by-default",
+            b"one\n",
+            [b"\x12" + b"extra.txt", ENTER, b"X", SAVE, EXIT, b"Y", SAVE],
+            b"Yone\n",
+            args=[],
+            rcfile="set newbuffer\n",
+            setup=lambda root: (root / "extra.txt").write_bytes(b"more\n"),
+            others={"extra.txt": b"Xmore\n"},
+        ),
+        Scenario(
+            "hint-at-top-of-file",
+            b"one\n",
+            [b"\x08"],
+            check=expect_shown(b"^F = Ctrl+F    M-F = Alt+F"),
+        ),
+        Scenario(
+            "refuse-a-name-that-ends-in-a-slash",
+            b"one\n",
+            [b"\x12" + b"absent/", ENTER, b"X", SAVE],
+            b"Xone\n",
+            args=["-I", "missing/"],
+            check=expect_shown(b"'missing/' is an invalid filename", b"'absent/' is an invalid"),
+        ),
+        Scenario(
+            "linter-messages-for-two-files",
+            b"one\ntwo\nthree\n",
+            [
+                b"\x14\x19",
+                b"\x16",
+                b"y",
+                CANCEL,
+                b"X" + SAVE,
+                EXIT,
+                b"Y" + SAVE,
+            ],
+            b"one\ntYwo\nthree\n",
+            args=[],
+            filename="file.lint",
+            rcfile='syntax lint "\\.lint$"\nlinter lint-it\n',
+            tools={"lint-it": "echo \"$1:2,2: first\"; echo other.txt:2:3: second >&2; exit 1"},
+            setup=lambda root: (root / "other.txt").write_bytes(b"four\nfive\n"),
+            others={"other.txt": b"four\nfiXve\n"},
+            check=expect_shown(b"Message for 'other.txt'. Open this file? "),
+            settle=0.4,
+        ),
+        Scenario(
+            "linter-without-messages",
+            b"one\n",
+            [b"\x14\x19"],
+            args=[],
+            filename="file.lint",
+            rcfile='syntax lint "\\.lint$"\nlinter lint-it --all\n',
+            tools={"lint-it": "echo nothing to see here"},
+            check=expect_shown(b"Zero messages from 'lint-it --all'"),
+            settle=0.4,
+        ),
+        Scenario(
+            "linter-that-does-not-exist",
+            b"one\n",
+            [b"\x14\x19"],
+            args=[],
+            filename="file.lint",
+            rcfile='syntax lint "\\.lint$"\nlinter no-such-linter --all\n',
+            check=expect_shown(b"Error invoking 'no-such-linter --all'"),
+            settle=0.4,
+        ),
     ]
     return result
 
@@ -501,7 +661,7 @@ def run_scenario(executable: str, case: Scenario) -> str | None:
             if status < 0 or b"panicked at" in session.transcript:
                 return f"editor crashed (status {status})"
             actual = target.read_bytes()
-            if case.check is None and case.expected is not None and actual != case.expected:
+            if case.expected is not None and actual != case.expected:
                 return f"saved {actual[:120]!r}, expected {case.expected[:120]!r}"
             for name, content in case.others.items():
                 if not (root / name).exists():

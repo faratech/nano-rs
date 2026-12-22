@@ -4,11 +4,12 @@
     unpredictable_function_pointer_comparisons,
     clippy::all
 )]
-// When building with a reduced feature set, code that only serves the
-// feature-gated paths shows up as unused; don't warn about it there.
-// The default-features build stays warning-clean and strict.
+// When building with a reduced feature set, or for Windows, code that only
+// serves the absent paths shows up as unused; don't warn about it there.
+// The default-features build on Unix stays warning-clean and strict.
 #![cfg_attr(
     not(all(
+        unix,
         not(feature = "tiny"),
         feature = "color",
         feature = "nanorc",
@@ -27,7 +28,6 @@
         feature = "tabcomp",
         feature = "wordcomp",
         feature = "comment",
-        feature = "libmagic",
         feature = "operatingdir",
         feature = "extra"
     )),
@@ -46,6 +46,7 @@ pub mod history;
 mod installer;
 pub mod move_; // C: move.c (move is a Rust keyword)
 pub mod nano;
+pub mod posix_regex;
 pub mod prompt;
 pub mod rcfile;
 pub mod search;
