@@ -46,6 +46,16 @@ fn interrupt() -> MutexGuard<'static, Interrupt> {
     INTERRUPT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn cancel_requested() -> bool {
+    matches!(
+        &*interrupt(),
+        Interrupt::Cancels {
+            cancelled: true,
+            ..
+        }
+    )
+}
+
 /// Kill all programs in the given job, however deeply they are nested.
 fn terminate(job: &OwnedHandle) {
     let exit_code = STATUS_CONTROL_C_EXIT.0 as u32;
@@ -140,13 +150,7 @@ impl ConsoleSession {
 
     /// Whether the user pressed ^C since the start of the session.
     pub fn was_cancelled(&self) -> bool {
-        matches!(
-            &*interrupt(),
-            Interrupt::Cancels {
-                cancelled: true,
-                ..
-            }
-        )
+        cancel_requested()
     }
 }
 
@@ -284,6 +288,79 @@ pub fn tool_command(program: &str) -> io::Result<Command> {
     Ok(command)
 }
 
+/// Find the misspelled words in the text with the spell checker that is part of
+/// Windows, in the language of the user, or else in English.  ^C ends it early when
+/// there is a session that it cancels.
+#[cfg(feature = "speller")]
+pub fn find_misspellings(text: String) -> io::Result<Vec<String>> {
+    use windows::Win32::Globalization::{
+        CORRECTIVE_ACTION_DELETE, GetUserDefaultLocaleName, ISpellChecker, ISpellCheckerFactory,
+        SpellCheckerFactory,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::core::HSTRING;
+
+    fn create_checker() -> windows::core::Result<ISpellChecker> {
+        let mut name = [0; 85];
+        let length = unsafe { GetUserDefaultLocaleName(&mut name) };
+        let length = usize::try_from(length - 1).unwrap_or(0);
+        let language = HSTRING::from_wide(&name[..length]);
+        unsafe {
+            let factory: ISpellCheckerFactory =
+                CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)?;
+            if factory.IsSupported(&language)?.as_bool() {
+                factory.CreateSpellChecker(&language)
+            } else {
+                factory.CreateSpellChecker(&HSTRING::from("en-US"))
+            }
+        }
+    }
+
+    fn check(text: &str) -> windows::core::Result<Vec<String>> {
+        let checker = create_checker()?;
+        let mut words = Vec::new();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            if cancel_requested() {
+                break;
+            }
+            // A null character would hide the rest of the line.
+            let line: Vec<u16> = line.replace('\0', " ").encode_utf16().collect();
+            let mistakes = unsafe { checker.Check(&HSTRING::from_wide(&line)) }?;
+            let mut mistake = None;
+            while unsafe { mistakes.Next(&mut mistake) }.is_ok() {
+                let Some(found) = mistake.take() else { break };
+                let (start, length, action) = unsafe {
+                    (
+                        found.StartIndex()? as usize,
+                        found.Length()? as usize,
+                        found.CorrectiveAction()?,
+                    )
+                };
+                // A word that occurs twice in a row is not a misspelled one.
+                if action != CORRECTIVE_ACTION_DELETE {
+                    if let Some(word) = line.get(start..start + length) {
+                        words.push(String::from_utf16_lossy(word));
+                    }
+                }
+            }
+        }
+        Ok(words)
+    }
+
+    // Use a thread, so as not to decide on the COM apartment of the main one.
+    std::thread::spawn(move || {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        let result = check(&text);
+        unsafe { CoUninitialize() };
+        Ok(result?)
+    })
+    .join()
+    .unwrap_or_else(|_| Err(io::Error::other("the spell checker crashed")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +464,18 @@ mod tests {
         }
         drop(session);
         assert_eq!(unsafe { (GetConsoleCP(), GetConsoleOutputCP()) }, before);
+    }
+
+    #[cfg(feature = "speller")]
+    #[test]
+    fn the_spell_checker_of_windows_reports_only_misspellings() {
+        let _guard = CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = "This is is a mispelled word.\r\n\r\nAnd here\0are qwrtzx teh others.\n";
+        match find_misspellings(text.to_string()) {
+            Ok(words) => assert_eq!(words, ["mispelled", "qwrtzx", "teh"]),
+            // Some editions of Windows come without a dictionary.
+            Err(error) => eprintln!("not tested: {error}"),
+        }
     }
 
     #[test]

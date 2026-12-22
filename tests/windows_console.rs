@@ -617,3 +617,69 @@ fn an_interactive_speller_gets_the_keyboard_and_gives_it_back() {
     editor.wait_for_file("file.txt", "XYone two\r\n");
     editor.quit();
 }
+
+/// Prepare for the ordinary spell check, with only these programs to be found.
+fn with_programs(text: &str, programs: Vec<(&'static str, &'static str)>) -> Setup {
+    let mut setup = Setup::new(text);
+    setup.files = programs;
+    let system = std::env::var("SystemRoot").unwrap();
+    let path = format!(r"{{folder}}\tools;{system}\System32");
+    setup.environment.push(("PATH", path));
+    setup
+}
+
+#[test]
+fn hunspell_is_used_when_it_is_installed() {
+    // This one is there only when the arguments are right.
+    let script = "@if \"%*\"==\"-l -i UTF-8\" (echo two& echo ONE& echo two)\r\n";
+    let setup = with_programs("one two ONE two\r\n", vec![("tools/hunspell.cmd", script)]);
+    let editor = setup.start();
+    editor.press(&[SPELL]);
+    editor.wait_for_text("Edit a replacement");
+    editor.press(&["x", ENTER]);
+    editor.wait_for_text("Replace this instance?");
+    editor.press(&["a"]);
+    editor.press(&["y", ENTER, "a"]);
+    editor.wait_for_text("Finished checking spelling");
+    editor.press(&[SAVE]);
+    editor.wait_for_file("file.txt", "one twoy ONEx twoy\r\n");
+    editor.quit();
+}
+
+#[test]
+fn windows_checks_the_spelling_when_hunspell_is_absent_or_fails() {
+    let failing = ("tools/hunspell.cmd", "@exit 1\r\n");
+    for programs in [vec![], vec![failing]] {
+        let editor = with_programs("A mispelled word.\r\n", programs).start();
+        editor.press(&[SPELL]);
+        let without_dictionary = || editor.screen().contains("Could not check spelling");
+        editor.wait_until("an answer", || {
+            without_dictionary() || editor.screen().contains("Edit a replacement")
+        });
+        if without_dictionary() {
+            eprintln!("this Windows has no dictionary, so it was not tested");
+            continue;
+        }
+        editor.press(&["\x7f".repeat(9).as_str(), "misspelled", ENTER]);
+        editor.wait_for_text("Replace this instance?");
+        editor.press(&["y"]);
+        editor.wait_for_text("Finished checking spelling");
+        editor.press(&[SAVE]);
+        editor.wait_for_file("file.txt", "A misspelled word.\r\n");
+        editor.quit();
+    }
+}
+
+#[test]
+fn a_spell_check_can_be_cancelled() {
+    let slow = ("tools/hunspell.cmd", "@ping -n 60 127.0.0.1\r\n");
+    let editor = with_programs("one\r\n", vec![slow]).start();
+    editor.press(&[SPELL]);
+    editor.wait_for_text("Invoking spell checker");
+    std::thread::sleep(Duration::from_millis(700));
+    editor.press(&[CANCEL]);
+    editor.wait_for_text("Cancelled");
+    editor.press(&["X", SAVE]);
+    editor.wait_for_file("file.txt", "Xone\r\n");
+    editor.quit();
+}

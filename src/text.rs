@@ -4508,7 +4508,7 @@ fn get_region_as_lines_coords() -> Option<(LinePtr, usize, LinePtr, usize)> {
 /// A speller helper, found the way C nano's execlp() finds it except that
 /// empty and relative PATH entries are skipped: spell checking a file inside
 /// an untrusted directory must not run a `sort` or `spell` planted there.
-#[cfg(feature = "speller")]
+#[cfg(all(feature = "speller", not(windows)))]
 fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
     std::env::var_os("PATH")
         .and_then(|path| crate::utils::find_in_path_value(program, &path))
@@ -4521,20 +4521,11 @@ fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
         })
 }
 
-/* C: void spell_check(const char *tempfile_name) */
-#[cfg(feature = "speller")]
-pub fn spell_check(tempfile_name: &str) {
+/// Let a spell checker look for the misspelled words in the given file.  Returns
+/// one word per line, in alphabetical order, and what went wrong, if anything.
+#[cfg(all(feature = "speller", not(windows)))]
+fn find_misspellings(tempfile_name: &str) -> (Vec<u8>, Option<String>) {
     use std::process::Stdio;
-
-    if cfg!(not(unix)) {
-        statusline(
-            MessageType::Alert,
-            "External spell checking is not supported on this platform",
-        );
-        return;
-    }
-
-    statusbar(tr!("Invoking spell checker..."));
 
     // Use 'hunspell'; when that isn't installed, fall back to 'spell'.
     let checked = std::fs::File::open(tempfile_name).and_then(|input| {
@@ -4547,9 +4538,11 @@ pub fn spell_check(tempfile_name: &str) {
             .stdin(input)
             .output()
     });
-    let (found_words, speller_failed) = match checked {
-        Ok(output) => (output.stdout, !output.status.success()),
-        Err(_) => (Vec::new(), true),
+    let complaint = |program: &str| Some(format!(tr!("Error invoking '{}'"), program));
+    let (found_words, failure) = match checked {
+        Ok(output) if output.status.success() => (output.stdout, None),
+        Ok(output) => (output.stdout, complaint("spell")),
+        Err(_) => (Vec::new(), complaint("spell")),
     };
 
     // Use -f to mix upper and lower case.  As sort reads all of its input
@@ -4567,16 +4560,69 @@ pub fn spell_check(tempfile_name: &str) {
         }
         child.wait_with_output()
     });
-    let misspellings = match sorted {
-        Ok(output) if output.status.success() => output.stdout,
-        _ => {
-            statusline(
-                MessageType::Alert,
-                &format!(tr!("Error invoking '{}'"), "sort"),
-            );
-            return;
+    match sorted {
+        Ok(output) if output.status.success() => (output.stdout, failure),
+        _ => (Vec::new(), complaint("sort")),
+    }
+}
+
+/// The same for Windows, which has no "spell", but a spell checker of its own, and
+/// whose "sort" cannot mix upper and lower case.
+#[cfg(all(feature = "speller", windows))]
+fn find_misspellings(tempfile_name: &str) -> (Vec<u8>, Option<String>) {
+    use crate::winproc::{ConsoleSession, spawn_in_job};
+    use std::process::Stdio;
+
+    let session = ConsoleSession::start(false);
+    let run_hunspell = || -> std::io::Result<Vec<u8>> {
+        let mut hunspell = tool_command("hunspell")?;
+        hunspell
+            .args(["-l", "-i", "UTF-8"])
+            .stdin(std::fs::File::open(tempfile_name)?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let output = spawn_in_job(&mut hunspell)?.wait_with_output()?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(std::io::Error::other("hunspell failed"))
         }
     };
+    // Hunspell fails when it has no dictionary for the language of the user.
+    let found = run_hunspell()
+        .map(|words| String::from_utf8_lossy(&words).into_owned())
+        .or_else(|_| {
+            let text = std::fs::read(tempfile_name)?;
+            let text = String::from_utf8_lossy(&text).into_owned();
+            Ok(crate::winproc::find_misspellings(text)?.join("\n"))
+        });
+    if session.was_cancelled() {
+        return (Vec::new(), Some(tr!("Cancelled").to_string()));
+    }
+    match found {
+        Ok(words) => (sort_words(&words).into_bytes(), None),
+        Err(error) => {
+            let error: std::io::Error = error;
+            let failure = format!(tr!("Could not check spelling: {}"), error);
+            (Vec::new(), Some(failure))
+        }
+    }
+}
+
+/// Sort words the way `sort -f` does.
+#[cfg(all(feature = "speller", any(windows, test)))]
+fn sort_words(words: &str) -> String {
+    let mut words: Vec<&str> = words.split_whitespace().collect();
+    words.sort_by_cached_key(|word| (word.to_uppercase(), *word));
+    words.join("\n")
+}
+
+/* C: void spell_check(const char *tempfile_name) */
+#[cfg(feature = "speller")]
+pub fn spell_check(tempfile_name: &str) {
+    statusbar(tr!("Invoking spell checker..."));
+
+    let (misspellings, failure) = find_misspellings(tempfile_name);
     let misspellings = String::from_utf8_lossy(&misspellings);
 
     // Save/restore flag states for case-sensitive forward non-regex search.
@@ -4600,11 +4646,8 @@ pub fn spell_check(tempfile_name: &str) {
     state_mut().flags = stash;
     state_mut().refresh_needed = true;
 
-    if speller_failed {
-        statusline(
-            MessageType::Alert,
-            &format!(tr!("Error invoking '{}'"), "spell"),
-        );
+    if let Some(failure) = failure {
+        statusline(MessageType::Alert, &failure);
     } else {
         statusline(MessageType::Remark, tr!("Finished checking spelling"));
     }
@@ -5567,6 +5610,15 @@ pub fn complete_a_word() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "speller")]
+    #[test]
+    fn misspelled_words_are_sorted_regardless_of_case() {
+        assert_eq!(
+            super::sort_words("teh\r\nbeta\r\nTeh\r\nAlpha\r\nteh\r\n"),
+            "Alpha\nbeta\nTeh\nteh\nteh"
+        );
+    }
 
     #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
     #[test]
