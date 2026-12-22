@@ -82,6 +82,19 @@ impl Editor {
         });
     }
 
+    /// Wait until nano is back after another program had the screen, and check that
+    /// it has drawn all parts of its own.
+    fn wait_for_repaint(&self) {
+        self.wait_until("a complete screen", || {
+            let screen = self.screen();
+            let entries: Vec<&str> = screen.split("\x1b[?1049h").collect();
+            entries.len() > 2
+                && ["GNU nano-rs", "one", "^G"]
+                    .iter()
+                    .all(|part| entries.last().unwrap().contains(part))
+        });
+    }
+
     /// Leave the editor, which proves that it still listens to the keyboard.
     fn quit(mut self) {
         self.press(&[EXIT]);
@@ -105,7 +118,8 @@ impl Drop for Editor {
     }
 }
 
-/// What to start nano with.
+/// What to start nano with.  In all but the text, "{folder}" stands for the folder
+/// that the file is in.
 struct Setup {
     text: String,
     arguments: Vec<String>,
@@ -136,8 +150,11 @@ impl Setup {
 
     fn start_in(self, folder: tempfile::TempDir) -> Editor {
         std::fs::write(folder.path().join("file.txt"), self.text).unwrap();
+        let expand = |text: &str| text.replace("{folder}", folder.path().to_str().unwrap());
         for (name, content) in &self.files {
-            std::fs::write(folder.path().join(name), content).unwrap();
+            let path = folder.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, expand(content)).unwrap();
         }
 
         let executable =
@@ -151,11 +168,11 @@ impl Setup {
         command.env_remove("SHELL");
         command.env("NANO_NO_UPDATE_CHECK", "1");
         for (name, value) in &self.environment {
-            command.env(name, value);
+            command.env(name, expand(value));
         }
         match &self.rcfile {
             Some(content) => {
-                std::fs::write(folder.path().join("nanorc"), content).unwrap();
+                std::fs::write(folder.path().join("nanorc"), expand(content)).unwrap();
                 command.arg("--rcfile=nanorc");
             }
             None => command.arg("--ignorercfiles"),
@@ -409,7 +426,9 @@ fn interrupts_do_not_end_the_editor() {
 #[test]
 fn text_can_be_piped_to_a_command_without_reading_its_output() {
     let editor = Setup::new("one\r\ntwo\r\n").start();
-    editor.press(&[EXECUTE, "||findstr \"^\" >seen.txt", ENTER, "X", SAVE]);
+    editor.press(&[EXECUTE, "||findstr \"^\" >seen.txt", ENTER]);
+    editor.wait_for_repaint();
+    editor.press(&["X", SAVE]);
     editor.wait_for_file("seen.txt", "one\r\ntwo\r\n");
     editor.wait_for_file("file.txt", "Xone\r\ntwo\r\n");
     editor.quit();
@@ -469,5 +488,132 @@ fn cmd_is_refused_in_a_network_folder() {
     editor.wait_for_text("cannot run in a network folder");
     editor.press(&["X", SAVE]);
     editor.wait_for_file("file.txt", "Xone\r\n");
+    editor.quit();
+}
+
+const FORMAT: &str = "\x14\x0f";
+const LINT: &str = "\x14\x19";
+const SPELL: &str = "\x1b[24~";
+
+/// Prepare for running a tool that is defined in the nanorc.
+fn with_tool(setting: &str, script: (&'static str, &'static str)) -> Setup {
+    let mut setup = Setup::new("one\r\n");
+    setup.rcfile = Some(format!("syntax text \"\\.txt$\"\n{setting}\n"));
+    setup.files.push(script);
+    setup
+}
+
+/// Check that a tool complains, and that it changes nothing.
+#[track_caller]
+fn check_tool_failure(setup: Setup, keys: &str, complaint: &str) {
+    let editor = setup.start();
+    editor.press(&[keys]);
+    editor.wait_for_text(complaint);
+    editor.press(&["X", SAVE]);
+    editor.wait_for_file("file.txt", "Xone\r\n");
+    editor.quit();
+}
+
+const REFORMAT: &str = "@echo now running\r\n@echo formatted %1>\"%~2\"\r\n";
+
+#[test]
+fn a_formatter_can_be_a_batch_file_in_a_folder_with_blanks() {
+    let setup = with_tool(
+        r#"formatter ""{folder}\my tools\re format.cmd" -i""#,
+        ("my tools/re format.cmd", REFORMAT),
+    );
+    check_setup(setup, &[FORMAT], "formatted -i\r\n");
+
+    let script = "@echo done>\"%~1\"\r\n";
+    let setup = with_tool(
+        r#"formatter "{folder}\my tools\re format.cmd""#,
+        ("my tools/re format.cmd", script),
+    );
+    check_setup(setup, &[FORMAT], "done\r\n");
+}
+
+#[test]
+fn a_formatter_is_found_in_the_path_without_its_extension() {
+    let mut setup = with_tool("formatter re-format -i", ("tools/re-format.cmd", REFORMAT));
+    let path = format!(r"{{folder}}\tools;{}", std::env::var("PATH").unwrap());
+    setup.environment.push(("PATH", path));
+    check_setup(setup, &[FORMAT], "formatted -i\r\n");
+}
+
+#[test]
+fn a_formatter_can_be_an_executable() {
+    let setup = with_tool(
+        r"formatter powershell -NoProfile -ExecutionPolicy Bypass -File {folder}\format.ps1",
+        ("format.ps1", "Set-Content $args[0] 'by a program'\r\n"),
+    );
+    check_setup(setup, &[FORMAT, UNDO, REDO], "by a program\r\n");
+}
+
+#[test]
+fn a_formatter_that_fails_changes_nothing() {
+    let crash = ("tool.cmd", "@echo bad>\"%~1\"\r\n@exit -1073741819\r\n");
+    let setup = with_tool(r"formatter {folder}\tool.cmd", crash);
+    check_tool_failure(setup, FORMAT, "Error invoking");
+
+    let setup = with_tool("formatter no-such-tool", ("unused", ""));
+    check_tool_failure(setup, FORMAT, "program not found");
+
+    // A program in the current folder has to be asked for by its place.
+    let setup = with_tool("formatter tool", ("tool.cmd", REFORMAT));
+    check_tool_failure(setup, FORMAT, "program not found");
+}
+
+#[test]
+fn a_formatter_can_be_cancelled() {
+    let slow = (
+        "tool.cmd",
+        "@echo bad>\"%~1\"\r\n@ping -n 60 127.0.0.1 >nul\r\n",
+    );
+    let editor = with_tool(r"formatter {folder}\tool.cmd", slow).start();
+    editor.press(&[FORMAT]);
+    editor.wait_for_text("Invoking formatter");
+    std::thread::sleep(Duration::from_millis(700));
+    editor.press(&[CANCEL]);
+    editor.wait_for_text("Cancelled");
+    editor.press(&["X", SAVE]);
+    editor.wait_for_file("file.txt", "Xone\r\n");
+    editor.quit();
+}
+
+#[test]
+fn a_linter_that_crashes_is_reported() {
+    let crash = ("tool.cmd", "@exit -1073741819\r\n");
+    let setup = with_tool(r"linter {folder}\tool.cmd", crash);
+    check_tool_failure(setup, LINT, "Error invoking");
+}
+
+#[test]
+fn a_linter_can_be_a_batch_file() {
+    let script = ("tools/tidy.cmd", "@echo file.txt:2:3: missing dot\r\n");
+    let mut setup = with_tool("linter tidy", script);
+    setup.text = "one\r\ntwo\r\n".to_string();
+    let path = format!(r"{{folder}}\tools;{}", std::env::var("PATH").unwrap());
+    setup.environment.push(("PATH", path));
+    let editor = setup.start();
+    editor.press(&[LINT]);
+    editor.wait_for_text("missing dot");
+    editor.press(&[CANCEL, "X", SAVE]);
+    editor.wait_for_file("file.txt", "one\r\ntwXo\r\n");
+    editor.quit();
+}
+
+#[test]
+fn an_interactive_speller_gets_the_keyboard_and_gives_it_back() {
+    let script = "@echo off\r\nset /p word=Which word? \r\necho one %word%>\"%~1\"\r\n";
+    let setup = with_tool(r"set speller {folder}\speller.cmd", ("speller.cmd", script));
+    let editor = setup.start();
+    editor.press(&[SPELL]);
+    editor.wait_for_text("Which word?");
+    editor.press(&["two", ENTER]);
+    editor.wait_for_text("Finished checking spelling");
+    editor.wait_for_repaint();
+    // ^C would now end nano or do nothing, if the keyboard were not raw again.
+    editor.press(&["X", CANCEL, "Y", SAVE]);
+    editor.wait_for_file("file.txt", "XYone two\r\n");
     editor.quit();
 }

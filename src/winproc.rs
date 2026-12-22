@@ -254,9 +254,31 @@ pub fn shell_command(line: &str) -> io::Result<Command> {
     } else {
         command.args(["-c", line]);
     }
-    // Without this, cmd.exe looks for programs in the current directory first,
-    // where an untrusted project may have planted a "sort.exe".
+    keep_out_of_current_folder(&mut command);
+    Ok(command)
+}
+
+/// Without this, cmd.exe looks for programs in the current directory first, where
+/// an untrusted project may have planted a "sort.exe" or a "node.exe".
+fn keep_out_of_current_folder(command: &mut Command) {
     command.env("NoDefaultCurrentDirectoryInExePath", "1");
+}
+
+/// A command for a speller, linter or formatter.
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+pub fn tool_command(program: &str) -> io::Result<Command> {
+    let path = crate::utils::find_tool(program)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "program not found"))?;
+    let is_batch_file = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if is_batch_file && in_network_folder() {
+        return Err(io::Error::other(
+            "batch files cannot run in a network folder",
+        ));
+    }
+    let mut command = Command::new(path);
+    keep_out_of_current_folder(&mut command);
     Ok(command)
 }
 

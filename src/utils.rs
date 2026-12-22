@@ -202,32 +202,92 @@ pub fn free_chararray(array: Vec<String>) {
 /// or the empty entry a leading, trailing or doubled ':' in PATH produces)
 /// would make the result depend on the current directory, which may be an
 /// untrusted tree, so they are skipped.
-#[cfg(any(feature = "speller", not(windows)))]
+#[cfg(any(
+    feature = "speller",
+    feature = "linter",
+    feature = "formatter",
+    not(windows)
+))]
 pub fn find_executable_in<I, P>(program: &str, dirs: I) -> Option<std::path::PathBuf>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<std::path::Path>,
 {
-    let file_name = executable_file_name(program);
+    let file_names = executable_file_names(program);
     dirs.into_iter()
         .filter(|dir| dir.as_ref().is_absolute())
-        .map(|dir| dir.as_ref().join(&file_name))
+        .find_map(|dir| find_first_executable(dir.as_ref(), &file_names))
+}
+
+#[cfg(any(
+    feature = "speller",
+    feature = "linter",
+    feature = "formatter",
+    not(windows)
+))]
+fn find_first_executable(
+    dir: &std::path::Path,
+    file_names: &[std::ffi::OsString],
+) -> Option<std::path::PathBuf> {
+    file_names
+        .iter()
+        .map(|file_name| dir.join(file_name))
         .find(|candidate| is_executable_file(candidate))
 }
 
-/// The file name `program` has on disk.  Like `Command::new()`'s own PATH
-/// search, an extensionless name means `name.exe` on Windows (EXE_SUFFIX is
-/// empty elsewhere), so `hunspell` keeps finding `hunspell.exe`.
-#[cfg(any(feature = "speller", not(windows)))]
-fn executable_file_name(program: &str) -> std::ffi::OsString {
-    let mut name = std::ffi::OsString::from(program);
-    if std::path::Path::new(program).extension().is_none() {
-        name.push(std::env::consts::EXE_SUFFIX);
+/// Find the program that the user configured as a tool: at the place that was
+/// given, or else in the absolute directories of PATH.
+#[cfg(all(
+    windows,
+    any(feature = "speller", feature = "linter", feature = "formatter")
+))]
+pub fn find_tool(program: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(program);
+    match (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(folder), Some(name)) if !folder.as_os_str().is_empty() => {
+            let folder = std::path::absolute(folder).ok()?;
+            find_first_executable(&folder, &executable_file_names(name))
+        }
+        _ => std::env::var_os("PATH").and_then(|path| find_in_path_value(program, &path)),
     }
-    name
 }
 
-#[cfg(any(feature = "speller", not(windows)))]
+/// The names that `program` can have on disk.  On Windows the extension is often
+/// left off; what npm installs is a ".cmd", for example.  The names come in the
+/// order in which cmd.exe looks for them.
+#[cfg(any(
+    feature = "speller",
+    feature = "linter",
+    feature = "formatter",
+    not(windows)
+))]
+fn executable_file_names(program: &str) -> Vec<std::ffi::OsString> {
+    const EXTENSIONS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+
+    let has_extension = |extension: &&str| {
+        let start = program.len().checked_sub(extension.len());
+        start
+            .and_then(|start| program.get(start..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(extension))
+    };
+    if cfg!(not(windows)) || EXTENSIONS.iter().any(has_extension) {
+        return vec![program.into()];
+    }
+    EXTENSIONS
+        .iter()
+        .map(|extension| format!("{program}{extension}").into())
+        .collect()
+}
+
+#[cfg(any(
+    feature = "speller",
+    feature = "linter",
+    feature = "formatter",
+    not(windows)
+))]
 fn is_executable_file(path: &std::path::Path) -> bool {
     match std::fs::metadata(path) {
         #[cfg(unix)]
@@ -243,7 +303,10 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 
 /// Look `program` up in a PATH value the way execlp() would, but only in its
 /// absolute directories (see `find_executable_in`).
-#[cfg(feature = "speller")]
+#[cfg(any(
+    feature = "speller",
+    all(windows, any(feature = "linter", feature = "formatter"))
+))]
 pub fn find_in_path_value(program: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
     find_executable_in(program, std::env::split_paths(path))
 }
@@ -773,22 +836,44 @@ mod tests {
 
     #[cfg(all(windows, feature = "speller"))]
     #[test]
-    fn windows_lookup_finds_extensionless_names_as_exe() {
-        // Command::new("hunspell") finds hunspell.exe on PATH; the absolute
-        // lookup that replaced it must too, or the speller never runs.
+    fn windows_lookup_adds_the_usual_extensions() {
         let root = tempfile::tempdir().unwrap();
-        let wanted = root.path().join("hunspell.exe");
-        std::fs::write(&wanted, b"MZ").unwrap();
+        let plant = |name: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"MZ").unwrap();
+            path
+        };
+        let hunspell = plant("hunspell.exe");
+        // npm installs these two, of which Windows can run only the second.
+        plant("prettier");
+        let prettier = plant("prettier.cmd");
+        let versioned = plant("clang-format-20.1.exe");
+        plant("notes.txt");
 
-        assert_eq!(
-            find_executable_in("hunspell", [root.path()]),
-            Some(wanted.clone())
-        );
-        assert_eq!(
-            find_executable_in("hunspell.exe", [root.path()]),
-            Some(wanted)
-        );
+        for (program, expected) in [
+            ("hunspell", Some(&hunspell)),
+            ("hunspell.exe", Some(&hunspell)),
+            ("HUNSPELL.EXE", Some(&hunspell)),
+            ("prettier", Some(&prettier)),
+            ("prettier.cmd", Some(&prettier)),
+            ("clang-format-20.1", Some(&versioned)),
+            ("hunspell.com", None),
+            ("notes.txt", None),
+        ] {
+            let found = find_executable_in(program, [root.path()]);
+            assert_eq!(
+                found.map(|path| path.to_string_lossy().to_lowercase()),
+                expected.map(|path| path.to_string_lossy().to_lowercase()),
+                "{program}"
+            );
+        }
         assert_eq!(find_executable_in("hunspell", ["."]), None);
+
+        // A program that is given with its folder is not looked for elsewhere.
+        let given = root.path().join("prettier");
+        assert_eq!(find_tool(given.to_str().unwrap()), Some(prettier));
+        assert_eq!(find_tool(root.path().join("cmd").to_str().unwrap()), None);
+        assert!(find_tool("cmd").is_some());
     }
 
     #[test]

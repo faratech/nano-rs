@@ -3915,9 +3915,54 @@ pub fn do_full_justify() {
 /* C: void construct_argument_list(char ***arguments, char *command, char *filename) */
 #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
 pub fn construct_argument_list(command: &str, filename: &str) -> Vec<String> {
-    let mut args: Vec<String> = command.split_whitespace().map(|s| s.to_string()).collect();
+    let mut args = if cfg!(windows) {
+        split_windows_command(command)
+    } else {
+        command.split_whitespace().map(|s| s.to_string()).collect()
+    };
     args.push(filename.to_string());
     args
+}
+
+/// Split a command at its blanks, except at those between double quotes, as many
+/// programs on Windows live in "C:\Program Files".
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn split_windows_command(command: &str) -> Vec<String> {
+    // The nanorc parser has taken off the quotes when there were no arguments.
+    if std::path::Path::new(command).is_file() {
+        return vec![command.to_string()];
+    }
+    let mut args = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    for character in command.chars() {
+        if character == '"' {
+            quoted = !quoted;
+            current.get_or_insert_default();
+        } else if character.is_whitespace() && !quoted {
+            args.extend(current.take());
+        } else {
+            current.get_or_insert_default().push(character);
+        }
+    }
+    args.extend(current);
+    args
+}
+
+/// The exit status of a tool that ended by itself.  A signal leaves no status, and
+/// a crash on Windows leaves a negative one.
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn normal_exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    status.code().filter(|&code| code >= 0)
+}
+
+/// A command for the program that the user configured as speller, linter or formatter.
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn tool_command(program: &str) -> std::io::Result<std::process::Command> {
+    #[cfg(windows)]
+    return crate::winproc::tool_command(program);
+    #[cfg(not(windows))]
+    Ok(std::process::Command::new(program))
 }
 
 /* C: bool replace_buffer(const char *filename, undo_type action, const char *operation) */
@@ -3974,23 +4019,35 @@ pub fn replace_buffer(filename: &str, action: UndoType, operation: &str) -> bool
     true
 }
 
+/// Run a speller or formatter, and tell whether ^C ended it.  An interactive
+/// speller gets the whole console, and decides for itself what ^C does.
+#[cfg(all(windows, any(feature = "speller", feature = "formatter")))]
+fn run_tool(
+    args: &[String],
+    interactive: bool,
+) -> (std::io::Result<std::process::ExitStatus>, bool) {
+    use crate::winproc::{ConsoleSession, spawn_in_job};
+
+    let session = if interactive {
+        ConsoleSession::hand_over()
+    } else {
+        ConsoleSession::start(false)
+    };
+    let status = tool_command(&args[0]).and_then(|mut tool| {
+        tool.args(&args[1..]);
+        if !interactive {
+            // It must not take the keys that are meant for the editor.
+            tool.stdin(std::process::Stdio::null());
+        }
+        spawn_in_job(&mut tool)?.wait()
+    });
+    (status, session.was_cancelled())
+}
+
 /* C: void treat(char *tempfile_name, char *theprogram, bool spelling) */
 #[cfg(any(feature = "speller", feature = "formatter"))]
 pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
     use std::fs;
-    use std::process::Command;
-
-    if cfg!(not(unix)) {
-        let tool = if spelling { "speller" } else { "formatter" };
-        statusline(
-            MessageType::Alert,
-            &format!(
-                "External {} execution is not supported on this platform",
-                tool
-            ),
-        );
-        return;
-    }
 
     let was_lineno = with_state(|s| {
         s.openfile
@@ -4054,18 +4111,21 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         })
         .flatten();
 
-    if spelling {
+    if !spelling {
+        statusbar(tr!("Invoking formatter..."));
+    } else if cfg!(not(windows)) {
         // Leave terminal raw mode for interactive spell checker.
         let _ = crossterm::terminal::disable_raw_mode();
-    } else {
-        statusbar(tr!("Invoking formatter..."));
     }
 
     let args = construct_argument_list(theprogram, tempfile_name);
 
     // Fork and exec.
     block_sigwinch(true);
-    let status = Command::new(&args[0]).args(&args[1..]).status();
+    #[cfg(not(windows))]
+    let status = tool_command(&args[0]).and_then(|mut tool| tool.args(&args[1..]).status());
+    #[cfg(windows)]
+    let (status, cancelled) = run_tool(&args, spelling);
     block_sigwinch(false);
 
     if spelling {
@@ -4082,7 +4142,22 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         full_refresh();
     }
 
+    #[cfg(windows)]
+    if cancelled {
+        statusline(MessageType::Alert, tr!("Cancelled"));
+        return;
+    }
+
     match status {
+        #[cfg(windows)]
+        Err(e) => {
+            statusline(
+                MessageType::Alert,
+                &format!(tr!("Error invoking '{}': {}"), args[0], e),
+            );
+            return;
+        }
+        #[cfg(not(windows))]
         Err(e) => {
             statusline(MessageType::Alert, &format!(tr!("Could not fork: {}"), e));
             return;
@@ -4090,17 +4165,16 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         Ok(s) => {
             // C: if (!WIFEXITED(status) || WEXITSTATUS(status) > 2) -> "Error invoking" + return;
             //    else if (WEXITSTATUS(status) != 0) -> "Program complained".
-            // A process killed by a signal has no exit code (code()==None) and must
-            // take the error-and-return path, not fall through to read the temp file.
-            let exited_normally = s.code().is_some();
-            let code = s.code().unwrap_or(-1);
-            if !exited_normally || code > 2 {
+            // A tool that crashed or was killed must take the error-and-return
+            // path, not fall through to read the temp file.
+            let code = normal_exit_code(s);
+            if code.is_none_or(|code| code > 2) {
                 statusline(
                     MessageType::Alert,
                     &format!(tr!("Error invoking '{}'"), args[0]),
                 );
                 return;
-            } else if code != 0 {
+            } else if code != Some(0) {
                 statusline(
                     MessageType::Alert,
                     &format!(tr!("Program '{}' complained"), args[0]),
@@ -4700,9 +4774,9 @@ pub fn do_linter() {
     let mut lintings = Vec::new();
     let read_result = std::io::Read::read_to_end(&mut reader, &mut lintings);
     drop(reader);
-    let exit_code = child.wait().ok().and_then(|status| status.code());
+    let exit_code = child.wait().ok().and_then(normal_exit_code);
 
-    // A linter that was killed by a signal has no exit code.
+    // A linter that crashed or was killed has no normal exit code.
     if exit_code.is_none_or(|code| code > 2) {
         statusline(
             MessageType::Alert,
@@ -4886,7 +4960,7 @@ fn spawn_with_joined_output(
     args: &[String],
 ) -> std::io::Result<(std::io::PipeReader, std::process::Child)> {
     let (reader, writer) = std::io::pipe()?;
-    let child = std::process::Command::new(&args[0])
+    let child = tool_command(&args[0])?
         .args(&args[1..])
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
@@ -5493,6 +5567,30 @@ pub fn complete_a_word() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+    #[test]
+    fn quotes_keep_the_parts_of_a_windows_command_together() {
+        use super::split_windows_command;
+
+        for (command, expected) in [
+            ("tidy  -q -m ", &["tidy", "-q", "-m"][..]),
+            (
+                r#""C:\Program Files\LLVM\clang-format.exe" -i"#,
+                &[r"C:\Program Files\LLVM\clang-format.exe", "-i"],
+            ),
+            (r#"tool --name="a b" """#, &["tool", "--name=a b", ""]),
+            ("  ", &[]),
+        ] {
+            assert_eq!(split_windows_command(command), expected, "{command}");
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("my tool");
+        std::fs::write(&program, "").unwrap();
+        let program = program.to_str().unwrap();
+        assert_eq!(split_windows_command(program), [program]);
+    }
 
     #[cfg(feature = "linter")]
     #[test]
