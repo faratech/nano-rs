@@ -180,9 +180,9 @@ resource); the upstream `GNU_NANO_VERSION` const is edited by hand only when
 rebasing onto a new GNU nano. Keep the tag equal to the crate version:
 
 ```sh
-python3 bump-version.py patch          # 0.0.18 -> 0.0.19
-python3 bump-version.py minor          # 0.0.18 -> 0.1.0
-python3 bump-version.py major          # 0.0.18 -> 1.0.0
+python3 bump-version.py patch          # 0.1.0 -> 0.1.1
+python3 bump-version.py minor          # 0.1.0 -> 0.2.0
+python3 bump-version.py major          # 0.1.0 -> 1.0.0
 python3 bump-version.py --set 0.2.0    # set an exact version
 python3 bump-version.py minor --dry-run  # preview without writing
 ```
