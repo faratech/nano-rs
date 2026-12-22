@@ -57,9 +57,12 @@ windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 # Embeds Windows version metadata (media/nano.rc) via build.rs on Windows.

@@ -1367,6 +1367,8 @@ pub fn set_up_sigwinch_handler() {
 
 /* C: void set_up_signal_handlers(void) */
 pub fn set_up_signal_handlers() {
+    #[cfg(windows)]
+    crate::winproc::install_console_handler();
     #[cfg(unix)]
     unsafe {
         // Trap SIGINT and SIGQUIT (ignore them).
