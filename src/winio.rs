@@ -524,7 +524,8 @@ pub fn signal_safe_terminal_restore() {
         return;
     }
 
-    const RESTORE_DISPLAY: &[u8] = b"\x1B[?2004l\x1B[?25h\x1B[?1049l";
+    const RESTORE_DISPLAY: &[u8] =
+        b"\x1B[?1006l\x1B[?1015l\x1B[?1003l\x1B[?1002l\x1B[?1000l\x1B[?2004l\x1B[?25h\x1B[?1049l";
     unsafe {
         let _ = libc::write(
             libc::STDOUT_FILENO,
@@ -600,6 +601,9 @@ pub fn install_terminal_panic_hook() {
                 emergency_terminal_restore();
             }
             previous_hook(panic_info);
+            if is_ui_thread {
+                crate::nano::save_buffers_after_panic();
+            }
         }));
     });
 }
@@ -1209,6 +1213,7 @@ pub fn read_keys_from() {
     KEY_BUFFER.with(|kb| kb.borrow_mut().clear());
     NEXTCODES_IDX.with(|ni| *ni.borrow_mut() = 0);
     WAITING_CODES.with(|wc| *wc.borrow_mut() = 0);
+    discard_mouse_events();
 
     #[cfg(not(feature = "tiny"))]
     {
@@ -1562,27 +1567,38 @@ fn translate_key_event(ke: KeyEvent) {
     }
 }
 
-// Thread-local storage for the last mouse event (replaces C's global MEVENT).
+// The mouse events that belong to the KEY_MOUSE_CODEs in the key buffer, oldest
+// first (the counterpart of ncurses' event queue that getmouse() reads from).
 #[cfg(feature = "mouse")]
 thread_local! {
-    static LAST_MOUSE_EVENT: RefCell<Option<NanoMouseEvent>> = RefCell::new(None);
+    static MOUSE_EVENTS: RefCell<std::collections::VecDeque<NanoMouseEvent>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Forget the mouse events whose keycodes were dropped from the key buffer.
+fn discard_mouse_events() {
+    #[cfg(feature = "mouse")]
+    MOUSE_EVENTS.with(|events| events.borrow_mut().clear());
 }
 
 /// Translate a crossterm mouse event into a nano mouse event code.
 #[cfg(feature = "mouse")]
 fn translate_mouse_event(me: MouseEvent) {
-    let ev = NanoMouseEvent {
-        y: me.row,
-        x: me.column,
-        bstate: match me.kind {
-            MouseEventKind::Down(MouseButton::Left) => BUTTON1_CLICKED,
-            MouseEventKind::Up(MouseButton::Left) => BUTTON1_RELEASED,
-            MouseEventKind::ScrollUp => BUTTON4_PRESSED,
-            MouseEventKind::ScrollDown => BUTTON5_PRESSED,
-            _ => 0,
-        },
+    // Ncurses merges a press and its release into a single click.  So act on the
+    // release only, or every click would be handled twice.
+    let bstate = match me.kind {
+        MouseEventKind::Up(MouseButton::Left) => BUTTON1_RELEASED,
+        MouseEventKind::ScrollUp => BUTTON4_PRESSED,
+        MouseEventKind::ScrollDown => BUTTON5_PRESSED,
+        _ => return,
     };
-    LAST_MOUSE_EVENT.with(|m| *m.borrow_mut() = Some(ev));
+    MOUSE_EVENTS.with(|events| {
+        events.borrow_mut().push_back(NanoMouseEvent {
+            y: me.row,
+            x: me.column,
+            bstate,
+        })
+    });
     push_keycode(KEY_MOUSE_CODE);
 }
 
@@ -2728,10 +2744,8 @@ pub fn get_kbinput(showcursor: bool) -> i32 {
 /* C: int get_mouseinput(int *mouse_y, int *mouse_x) */
 #[cfg(feature = "mouse")]
 pub fn get_mouseinput(mouse_y: &mut i32, mouse_x: &mut i32) -> i32 {
-    let event = LAST_MOUSE_EVENT.with(|m| m.borrow().clone());
-    let event = match event {
-        Some(e) => e,
-        None => return -1,
+    let Some(event) = MOUSE_EVENTS.with(|events| events.borrow_mut().pop_front()) else {
+        return -1;
     };
 
     let (mid_y, mid_rows, mid_x, mid_cols) =
@@ -3352,9 +3366,11 @@ pub fn display_string<T: AsRef<[u8]> + ?Sized>(
     if cur_col > beyond || (pos < bytes.len() && (isprompt || (isdata && !softwrap))) {
         #[cfg(feature = "utf8")]
         {
+            // `converted` consists of whole characters in every locale, so
+            // don't use step_left(), which can move by single bytes.
             let mut trim_pos = converted.len();
-            while trim_pos > 0 {
-                trim_pos = step_left(&converted, trim_pos);
+            while let Some((start, _)) = converted[..trim_pos].char_indices().next_back() {
+                trim_pos = start;
                 if !is_zerowidth(&converted[trim_pos..]) {
                     break;
                 }
@@ -3378,6 +3394,19 @@ pub fn display_string<T: AsRef<[u8]> + ?Sized>(
     tl_set!(IS_SHORTER, cur_col < beyond);
 
     converted
+}
+
+/// C: actual_x() -- for text that is a String.  Without UTF-8 mode, actual_x()
+/// counts every byte as a column, but display_string() and the prompts hold
+/// high bytes as two-byte characters that take one column each.
+pub fn actual_x_of_str(text: &str, column: usize) -> usize {
+    if crate::chars::using_utf8() {
+        actual_x(text, column)
+    } else {
+        text.char_indices()
+            .nth(column)
+            .map_or(text.len(), |(start, _)| start)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3766,7 +3795,7 @@ fn print_state_word(state: &str, statelen: usize, cols: usize, x: u16, y: u16) {
             let col = (cols - statelen) as u16;
             let _ = queue!(stdout, MoveTo(x + col, y), Print(state));
         } else {
-            let truncated = &state[..actual_x(state, cols)];
+            let truncated = &state[..actual_x_of_str(state, cols)];
             let _ = queue!(stdout, MoveTo(x, y), Print(truncated));
         }
     }
@@ -4167,6 +4196,7 @@ pub fn statusline(importance: MessageType, msg: &str) {
     // so it cannot destroy in-flight UTF-8 continuation bytes.
     if importance >= MessageType::Ahem {
         WAITING_CODES.with(|wc| *wc.borrow_mut() = 0);
+        discard_mouse_events();
         NEXTCODES_IDX.with(|ni| *ni.borrow_mut() = 0);
     }
 
@@ -4301,7 +4331,7 @@ pub fn post_one_key(keystroke: &str, tag: &str, width: i32) {
     // Key name in KEY_COMBO color (reverse video by default).
     let key_pair = state().interface_color_pair[KEY_COMBO];
     queue_interface_color(&mut stdout, key_pair);
-    let ks_len = actual_x(keystroke, width);
+    let ks_len = actual_x_of_str(keystroke, width);
     let ks_display = &keystroke[..ks_len];
     let _ = queue!(stdout, Print(ks_display));
     queue_reset_color(&mut stdout);
@@ -4317,7 +4347,7 @@ pub fn post_one_key(keystroke: &str, tag: &str, width: i32) {
     // Function name in FUNCTION_TAG color (normal by default).
     let func_pair = state().interface_color_pair[FUNCTION_TAG];
     queue_interface_color(&mut stdout, func_pair);
-    let tag_len = actual_x(tag, remaining - 1);
+    let tag_len = actual_x_of_str(tag, remaining - 1);
     let tag_display = &tag[..tag_len];
     let _ = queue!(stdout, Print(tag_display));
     queue_reset_color(&mut stdout);
@@ -5075,10 +5105,9 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
             && stripe_col as usize <= from_col_usize + editwincols
         {
             let target_column = (stripe_col as usize - from_col_usize).saturating_sub(1);
-            let target_x = actual_x(converted, target_column);
+            let target_x = actual_x_of_str(converted, target_column);
             let striped_char = if target_x < converted.len() {
-                let cl = char_length(&converted[target_x..]);
-                converted[target_x..target_x + cl].to_string()
+                converted[target_x..].chars().take(1).collect()
             } else {
                 " ".to_string()
             };
@@ -5197,10 +5226,10 @@ fn apply_syntax_highlighting(
                         0
                     };
 
-                    let thetext_x = actual_x(converted, start_col);
+                    let thetext_x = actual_x_of_str(converted, start_col);
                     let end_col = wideness(line_data, match_eo).saturating_sub(from_col);
                     let paintlen =
-                        actual_x(&converted[thetext_x..], end_col.saturating_sub(start_col));
+                        actual_x_of_str(&converted[thetext_x..], end_col.saturating_sub(start_col));
 
                     paint(v, start_col, &converted[thetext_x..thetext_x + paintlen]);
 
@@ -5259,7 +5288,7 @@ fn apply_syntax_highlighting(
                     Some(em) => {
                         // Only if it is visible, paint the part to be coloured.
                         if em.end() > from_x {
-                            let paintlen = actual_x(
+                            let paintlen = actual_x_of_str(
                                 converted,
                                 wideness(line_data, em.end()).saturating_sub(from_col),
                             );
@@ -5283,7 +5312,7 @@ fn apply_syntax_highlighting(
                 } else {
                     0
                 };
-                let thetext_x = actual_x(converted, start_col);
+                let thetext_x = actual_x_of_str(converted, start_col);
 
                 match end_re.find_at(line_data, start_eo) {
                     Some(em) => {
@@ -5291,7 +5320,7 @@ fn apply_syntax_highlighting(
                         // Only paint the match when it is visible on screen
                         // and more than zero characters long.
                         if end_eo > from_x && end_eo > start_so {
-                            let paintlen = actual_x(
+                            let paintlen = actual_x_of_str(
                                 &converted[thetext_x..],
                                 wideness(line_data, end_eo)
                                     .saturating_sub(from_col)
@@ -5395,11 +5424,11 @@ fn apply_mark_highlighting(
         let start_col = wideness(line_data, effective_top_x).saturating_sub(from_col);
         let start_col = start_col as i32;
         let start_col = start_col.max(0) as usize;
-        let thetext_x = actual_x(converted, start_col);
+        let thetext_x = actual_x_of_str(converted, start_col);
 
         let paintlen: Option<usize> = if effective_bot_x < till_x {
             let end_col = wideness(line_data, effective_bot_x).saturating_sub(from_col);
-            Some(actual_x(
+            Some(actual_x_of_str(
                 &converted[thetext_x..],
                 end_col.saturating_sub(start_col),
             ))
@@ -6301,7 +6330,7 @@ pub fn spotlight(from_col: usize, to_col: usize) {
     apply_interface_color(spot_pair);
 
     let mut stdout = out();
-    let _ = queue!(stdout, Print(&word[..actual_x(&word, to_col_eff)]));
+    let _ = queue!(stdout, Print(&word[..actual_x_of_str(&word, to_col_eff)]));
 
     if overshoots {
         let cols = state().midwin.cols;
@@ -6360,7 +6389,7 @@ pub fn spotlight_softwrapped(from_col: usize, to_col: usize) {
 
         apply_interface_color(spot_pair);
         let mut stdout = out();
-        let _ = queue!(stdout, Print(&word[..actual_x(&word, break_col)]));
+        let _ = queue!(stdout, Print(&word[..actual_x_of_str(&word, break_col)]));
         reset_color();
 
         if end_of_line {
@@ -6635,7 +6664,7 @@ pub fn footwin_mvwaddstr(row: i32, col: i32, s: &str) {
 /// Move to (row, col) in footwin and print at most n bytes of a string.
 pub fn footwin_mvwaddnstr(row: i32, col: i32, s: &str, n: usize) {
     let (fx, fy) = with_state(|s| (s.footwin.x, s.footwin.y));
-    let truncated = &s[..actual_x(s, n).min(s.len())];
+    let truncated = &s[..actual_x_of_str(s, n).min(s.len())];
     let _ = queue!(
         out(),
         MoveTo(fx + col as u16, fy + row as u16),
@@ -6711,6 +6740,16 @@ mod tests {
         IS_TERMINAL_UI_THREAD.with(|is_ui_thread| is_ui_thread.set(previous));
 
         assert!(!worker_owns_terminal);
+    }
+
+    #[test]
+    fn offsets_in_a_string_are_char_boundaries_without_utf8_mode() {
+        let was_using_utf8 = crate::chars::using_utf8();
+        crate::chars::remember_utf8(false);
+        assert_eq!(actual_x_of_str("aéb", 1), 1);
+        assert_eq!(actual_x_of_str("aéb", 2), 3);
+        assert_eq!(actual_x_of_str("aéb", 9), 4);
+        crate::chars::remember_utf8(was_using_utf8);
     }
 
     #[test]

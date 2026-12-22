@@ -363,6 +363,9 @@ pub struct AppState {
     /// Together with `openfile` this models C's circular openfilestruct list.
     #[cfg(feature = "multibuffer")]
     pub buffer_ring: std::collections::VecDeque<Box<OpenFileStruct>>,
+    /// The buffer being edited while the help viewer shows its own text.
+    #[cfg(feature = "help")]
+    pub buffer_behind_help: Option<Box<OpenFileStruct>>,
     /// Monotonic creation counter; the oldest surviving buffer plays the
     /// role of C's `startfile` for buffer numbering.
     #[cfg(feature = "multibuffer")]
@@ -693,6 +696,8 @@ impl AppState {
             openfile: None,
             #[cfg(feature = "multibuffer")]
             buffer_ring: std::collections::VecDeque::new(),
+            #[cfg(feature = "help")]
+            buffer_behind_help: None,
             #[cfg(feature = "multibuffer")]
             buffer_seq_counter: 0,
 
@@ -903,7 +908,8 @@ impl AppState {
                     }
                 }
                 // C's remove_magicline() also drops the counted newline.
-                of.totsize -= 1;
+                // The help viewer doesn't count the size of its text.
+                of.totsize = of.totsize.saturating_sub(1);
             }
         }
     }
@@ -1055,6 +1061,11 @@ pub fn state_mut() -> StateRefMut {
             _owner: owner,
         }
     })
+}
+
+/// Whether nothing holds a borrow of the AppState, so that it can be used.
+pub fn state_is_available() -> bool {
+    STATE.with(|s| s.0.try_borrow_mut().is_ok())
 }
 
 /// Scoped read access to AppState.
@@ -1791,6 +1802,13 @@ pub fn add_to_sclist(
     function: FuncPtr,
     toggle: i32,
 ) {
+    // This may note in STATE that some binding uses Shift+Meta.
+    let resolved_keycode = if keycode != 0 {
+        keycode
+    } else {
+        keycode_from_string(scstring)
+    };
+
     with_state_mut(|s| {
         #[cfg(not(feature = "tiny"))]
         let ordinal = if toggle != 0 {
@@ -1802,12 +1820,6 @@ pub fn add_to_sclist(
             s.tailsc_toggle_counter
         } else {
             0
-        };
-
-        let resolved_keycode = if keycode != 0 {
-            keycode
-        } else {
-            keycode_from_string(scstring)
         };
 
         let entry = KeyStruct {

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.29"
-cap-std = "4.0.3"
+cap-std = { version = "4.0.3", optional = true }
 regex = { version = "1.13", default-features = false, features = ["std", "unicode"] }
 libc = "0.2"
 unicode-width = "0.2"
@@ -46,7 +46,7 @@ tabcomp      = []
 wordcomp     = []
 comment      = []
 libmagic     = ["dep:magic"]
-operatingdir = []
+operatingdir = ["dep:cap-std"]
 extra        = []
 
 # Windows-only: native GitHub-release self-updater (src/installer.rs).
@@ -71,8 +71,8 @@ proptest = "1"
 crossterm = { path = "vendor/crossterm-0.29.0" }
 
 # Size-tuned release build. opt-level="z" + panic="abort" trade run speed and
-# unwinding for a much smaller binary; crash-time emergency save uses SIGSEGV/
-# SIGABRT handlers (nano.rs), so abort-on-panic stays compatible.
+# unwinding for a much smaller binary; the panic hook (winio.rs) saves modified
+# buffers before the abort, so abort-on-panic stays compatible.
 [profile.release]
 opt-level = "z"
 lto = true

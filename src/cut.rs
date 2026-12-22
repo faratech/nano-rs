@@ -1938,8 +1938,9 @@ pub fn copy_text() {
         });
     } else if sans_newline {
         // Replace cutbottom with addition (no trailing sentinel).
-        with_state_mut(|s| {
-            if let Some(ref cb) = s.cutbottom.clone() {
+        let replaced = with_state_mut(|s| {
+            let old_bottom = s.cutbottom.replace(addition.clone());
+            if let Some(ref cb) = old_bottom {
                 let prev_weak = cb.borrow().prev.clone();
                 addition.borrow_mut().prev = prev_weak.clone();
                 if let Some(ref pw) = prev_weak {
@@ -1949,10 +1950,13 @@ pub fn copy_text() {
                 } else {
                     s.cutbuffer = Some(addition.clone());
                 }
-                delete_node(cb.clone());
             }
-            s.cutbottom = Some(addition.clone());
+            old_bottom
         });
+        // delete_node() borrows the global state itself.
+        if let Some(node) = replaced {
+            delete_node(node);
+        }
     } else if state().flag_isset(CUT_FROM_CURSOR) {
         // Append addition after cutbottom (no sentinel manipulation).
         with_state_mut(|s| {

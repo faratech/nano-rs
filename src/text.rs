@@ -472,16 +472,42 @@ pub fn indent_a_line<T: AsRef<[u8]> + ?Sized>(line: &LinePtr, indentation: &T) {
     with_state_mut(|s| {
         if let Some(ref mut f) = s.openfile {
             f.totsize += indent_len;
-            // Compensate mark position if on this line.
-            let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-            if mark_is_this && f.mark_x > 0 {
-                f.mark_x += indent_len;
-            }
-            let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-            if cur_is_this && f.current_x > 0 {
-                f.current_x += indent_len;
-                f.placewewant = xplustabs();
-            }
+        }
+    });
+    compensate_rightward(line, indent_len);
+}
+
+/// Shift the mark and the cursor when text was inserted at the start of `line`.
+#[cfg(any(not(feature = "tiny"), feature = "comment"))]
+fn compensate_rightward(line: &LinePtr, rightshift: usize) {
+    let cursor_moved = with_state_mut(|s| {
+        let Some(ref mut f) = s.openfile else {
+            return false;
+        };
+        let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
+        if mark_is_this && f.mark_x > 0 {
+            f.mark_x += rightshift;
+        }
+        let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
+        if cur_is_this && f.current_x > 0 {
+            f.current_x += rightshift;
+            return true;
+        }
+        false
+    });
+    if cursor_moved {
+        want_cursor_column();
+    }
+}
+
+/// Make the cursor's current column the desired one for vertical movements.
+/// C: openfile->placewewant = xplustabs();
+fn want_cursor_column() {
+    // Compute the column first: xplustabs() borrows the global state itself.
+    let column = xplustabs();
+    with_state_mut(|s| {
+        if let Some(ref mut f) = s.openfile {
+            f.placewewant = column;
         }
     });
 }
@@ -620,27 +646,23 @@ pub fn length_of_white<T: AsRef<[u8]> + ?Sized>(text: &T) -> usize {
 
 /* C: void compensate_leftward(linestruct *line, size_t leftshift) */
 pub fn compensate_leftward(line: &LinePtr, leftshift: usize) {
-    with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-            if mark_is_this {
-                if f.mark_x < leftshift {
-                    f.mark_x = 0;
-                } else {
-                    f.mark_x -= leftshift;
-                }
-            }
-            let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-            if cur_is_this {
-                if f.current_x < leftshift {
-                    f.current_x = 0;
-                } else {
-                    f.current_x -= leftshift;
-                }
-                f.placewewant = xplustabs();
-            }
+    let cursor_moved = with_state_mut(|s| {
+        let Some(ref mut f) = s.openfile else {
+            return false;
+        };
+        let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
+        if mark_is_this {
+            f.mark_x = f.mark_x.saturating_sub(leftshift);
         }
+        let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
+        if cur_is_this {
+            f.current_x = f.current_x.saturating_sub(leftshift);
+        }
+        cur_is_this
     });
+    if cursor_moved {
+        want_cursor_column();
+    }
 }
 
 /* C: void unindent_a_line(linestruct *line, size_t indent_len) */
@@ -791,17 +813,9 @@ pub fn comment_line<T: AsRef<[u8]> + ?Sized>(
             with_state_mut(|s| {
                 if let Some(ref mut f) = s.openfile {
                     f.totsize += pre_len + post_len;
-                    let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-                    if mark_is_this && f.mark_x > 0 {
-                        f.mark_x += pre_len;
-                    }
-                    let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-                    if cur_is_this && f.current_x > 0 {
-                        f.current_x += pre_len;
-                        f.placewewant = xplustabs();
-                    }
                 }
             });
+            compensate_rightward(line, pre_len);
             true
         }
         UndoType::Preflight => {
@@ -1127,7 +1141,8 @@ pub fn do_undo() {
 
     // Extract only the Copy scalars from the undo record — do NOT ptr::read the full struct
     // (it owns Box/String/Rc fields; a bitwise copy + Drop = double-free).
-    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, u_wassize) = unsafe {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, mut u_wassize) = unsafe {
         let u = &*u_ptr;
         (
             u.r#type,
@@ -1286,7 +1301,10 @@ pub fn do_undo() {
                 }
                 do_undo();
             }
-            return;
+            // The group is undone as a whole: finish with its first record.
+            if let Some(size) = current_undo_scalars().map(|(_, _, sizes)| sizes.0) {
+                u_wassize = size;
+            }
         }
         UndoType::Zap => {
             undidmsg = Some(tr!("erasure"));
@@ -1447,6 +1465,19 @@ pub fn do_undo() {
 #[cfg(feature = "tiny")]
 pub fn do_undo() {}
 
+/// The record at the undo cursor: its address, (head_lineno, head_x), and
+/// (wassize, newsize).
+#[cfg(all(not(feature = "tiny"), feature = "wrapping"))]
+#[allow(clippy::type_complexity)]
+fn current_undo_scalars() -> Option<(*mut UndoStruct, (isize, usize), (usize, usize))> {
+    let ptr = with_state(|s| s.openfile.as_ref().map(|f| f.current_undo))?;
+    if ptr.is_null() {
+        return None;
+    }
+    let u = unsafe { &*ptr };
+    Some((ptr, (u.head_lineno, u.head_x), (u.wassize, u.newsize)))
+}
+
 /// Advance openfile.current_undo to the next (older) item in the stack.
 #[cfg(not(feature = "tiny"))]
 fn advance_current_undo() {
@@ -1484,7 +1515,8 @@ pub fn do_redo() {
     // Find the item before current_undo in the chain (the item to redo).  Each
     // candidate pointer is obtained through `as_deref_mut`, because redo may
     // swap owned fields in the selected record.
-    let (has_undo, u_ptr): (bool, *mut UndoStruct) = with_state_mut(|s| {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (has_undo, mut u_ptr): (bool, *mut UndoStruct) = with_state_mut(|s| {
         let Some(f) = s.openfile.as_mut() else {
             return (false, std::ptr::null_mut());
         };
@@ -1531,7 +1563,8 @@ pub fn do_redo() {
     }
 
     // Extract only Copy scalars; never ptr::read the full struct.
-    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, u_newsize) = unsafe {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, mut u_newsize) = unsafe {
         let u = &*u_ptr;
         (
             u.r#type,
@@ -1652,11 +1685,15 @@ pub fn do_redo() {
                 }
                 do_redo();
             }
-            // Recursive redos can reborrow the undo chain, so use the scalars
-            // copied before recursion instead of dereferencing the old cursor.
-            goto_line_posx(u_head_lineno, u_head_x);
-            ensure_firstcolumn_is_aligned();
-            return;
+            // The group is redone as a whole: finish with its last record, which
+            // says where the cursor was after the wrapping.  Recursive redos can
+            // reborrow the undo chain, so don't use the old cursor any more.
+            if let Some((ptr, head, sizes)) = current_undo_scalars() {
+                u_ptr = ptr;
+                u_newsize = sizes.1;
+                goto_line_posx(head.0, head.1);
+                ensure_firstcolumn_is_aligned();
+            }
         }
         #[cfg(feature = "wrapping")]
         UndoType::SplitEnd => {
@@ -2478,10 +2515,11 @@ fn fill_undo_fields(action: UndoType, thisline: &LinePtr, current_x: usize, mess
             }
         }
 
-        // Update last_action.
+        // Update last_action; a Back or Del may have become a Join above.
+        let final_action = u.r#type;
         with_state_mut(|s| {
             if let Some(ref mut f) = s.openfile {
-                f.last_action = action;
+                f.last_action = final_action;
             }
         });
     }
@@ -3326,6 +3364,11 @@ pub fn rewrap_paragraph(line: &mut LinePtr, lead_string: &LineData, lead_len: us
             break;
         }
         let line_len = line_data.len();
+        // The lead comes from the paragraph's second line, so it can be longer
+        // than all of the text; then there is nothing left to wrap.
+        if lead_len > line_len {
+            break;
+        }
         let lead_width = wideness(&line_data, lead_len);
         let break_pos = break_line(
             &line_data[lead_len..],
@@ -4343,23 +4386,25 @@ pub fn fix_spello(word: &str) -> bool {
             .expect("a current line")
     });
     let was_firstcolumn = with_state(|s| s.openfile.as_ref().map(|f| f.firstcolumn).unwrap_or(0));
-    let was_x = with_state(|s| s.openfile.as_ref().map(|f| f.current_x).unwrap_or(0));
+    let mut was_x = with_state(|s| s.openfile.as_ref().map(|f| f.current_x).unwrap_or(0));
     let mut proceed = false;
+
+    // Remember the region now: the searching below moves the cursor inside it.
+    #[cfg(not(feature = "tiny"))]
+    let marked_region = if with_state(|s| s.openfile.as_ref().is_some_and(|f| f.mark.is_some())) {
+        let Some((top, top_x, bot, bot_x)) = get_region_as_lines_coords() else {
+            return false;
+        };
+        Some((mark_is_before_cursor(), top, top_x, bot, bot_x))
+    } else {
+        None
+    };
 
     #[cfg(not(feature = "tiny"))]
     {
-        let in_mark = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .map(|f| f.mark.is_some())
-                .unwrap_or(false)
-        });
-        if in_mark {
-            let Some((top, top_x, bot, bot_x)) = get_region_as_lines_coords() else {
-                return false;
-            };
-            let right_side_up = mark_is_before_cursor();
-            if right_side_up {
+        if let Some((right_side_up, top, top_x, bot, bot_x)) = &marked_region {
+            let (top_x, bot_x) = (*top_x, *bot_x);
+            if *right_side_up {
                 with_state_mut(|s| {
                     if let Some(ref mut f) = s.openfile {
                         f.current = Some(top.clone());
@@ -4441,8 +4486,7 @@ pub fn fix_spello(word: &str) -> bool {
 
         let answer = state().answer.clone();
         if proceed && word != answer {
-            let mut was_x_mut = was_x;
-            do_replace_loop(word, true, &was_current, &mut was_x_mut);
+            do_replace_loop(word, true, &was_current, &mut was_x);
             statusbar(tr!("Next word..."));
             napms(400);
         }
@@ -4451,18 +4495,8 @@ pub fn fix_spello(word: &str) -> bool {
     // Restore cursor position and viewport.
     #[cfg(not(feature = "tiny"))]
     {
-        let in_mark = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .map(|f| f.mark.is_some())
-                .unwrap_or(false)
-        });
-        if in_mark {
-            // Restore mark and cursor.
-            let right_side_up = mark_is_before_cursor();
-            let Some((top, top_x, _bot, _bot_x)) = get_region_as_lines_coords() else {
-                return proceed;
-            };
+        if let Some((right_side_up, top, top_x, _, _)) = marked_region {
+            // Restore the (compensated) end points of the marked region.
             if right_side_up {
                 with_state_mut(|s| {
                     if let Some(ref mut f) = s.openfile {
@@ -5679,6 +5713,63 @@ mod tests {
             line = node.borrow().next.clone();
         }
         result
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    fn cursor_and_wanted_column() -> (usize, usize) {
+        with_state(|s| {
+            let buffer = s.openfile.as_ref().unwrap();
+            (buffer.current_x, buffer.placewewant)
+        })
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn indenting_the_cursor_line_moves_the_cursor_along() {
+        let line = install_buffer("abc", 2);
+        with_state_mut(|s| s.tabsize = 8);
+
+        indent_a_line(&line, "\t");
+        assert_eq!(line.borrow().data, "\tabc");
+        assert_eq!(cursor_and_wanted_column(), (3, 10));
+
+        unindent_a_line(&line, 1);
+        assert_eq!(line.borrow().data, "abc");
+        assert_eq!(cursor_and_wanted_column(), (2, 2));
+
+        // A cursor inside the removed indentation ends up at the line's start.
+        let line = install_buffer("    abc", 2);
+        unindent_a_line(&line, 4);
+        assert_eq!(cursor_and_wanted_column(), (0, 0));
+    }
+
+    #[cfg(all(not(feature = "tiny"), feature = "comment"))]
+    #[test]
+    fn commenting_the_cursor_line_moves_the_cursor_along() {
+        let line = install_buffer("abc", 2);
+
+        assert!(comment_line(UndoType::Comment, &line, "//"));
+        assert_eq!(line.borrow().data, "//abc");
+        assert_eq!(cursor_and_wanted_column(), (4, 4));
+
+        assert!(comment_line(UndoType::Uncomment, &line, "//"));
+        assert_eq!(line.borrow().data, "abc");
+        assert_eq!(cursor_and_wanted_column(), (2, 2));
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn deleting_at_the_end_of_a_line_is_remembered_as_a_join() {
+        let (first, _second) = install_two_line_buffer("ab", "cd");
+        with_state_mut(|s| {
+            let buffer = s.openfile.as_mut().unwrap();
+            buffer.current = Some(first);
+            buffer.current_x = 2;
+        });
+
+        add_undo(UndoType::Del, None);
+        let last_action = with_state(|s| s.openfile.as_ref().unwrap().last_action);
+        assert!(last_action == UndoType::Join);
     }
 
     #[test]

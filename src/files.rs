@@ -1813,12 +1813,9 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
 
     #[cfg(feature = "operatingdir")]
     {
-        let confined = with_state(|s| {
-            s.operating_dir
-                .as_deref()
-                .map(|_od| outside_of_confinement_path(filename, false))
-                .unwrap_or(false)
-        });
+        // Checking a path may look up the home directory and store it in STATE.
+        let has_operating_dir = with_state(|s| s.operating_dir.is_some());
+        let confined = has_operating_dir && outside_of_confinement_path(filename, false);
         if confined {
             let od = state().operating_dir.clone().unwrap_or_default();
             statusline(
@@ -4472,12 +4469,9 @@ pub fn write_file(
 
     #[cfg(feature = "operatingdir")]
     if normal {
-        let confined = with_state(|s| {
-            s.operating_dir
-                .as_deref()
-                .map(|_od| outside_of_confinement_path(&realname, false))
-                .unwrap_or(false)
-        });
+        // Checking a path may look up the home directory and store it in STATE.
+        let has_operating_dir = with_state(|s| s.operating_dir.is_some());
+        let confined = has_operating_dir && outside_of_confinement_path(&realname, false);
         if confined {
             let od = state().operating_dir.clone().unwrap_or_default();
             statusline(
@@ -5165,9 +5159,6 @@ pub fn write_region_to_file(
     let stopper: Option<LinePtr> = if normal && bot_x > 0 && !ISSET!(NO_NEWLINES) {
         let new_node = make_new_node(botline.clone());
         new_node.borrow_mut().data = LineData::empty();
-        if let Some(ref bot) = botline {
-            bot.borrow_mut().next = Some(new_node.clone());
-        }
         Some(new_node)
     } else {
         None
@@ -5514,11 +5505,8 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
 
         if method == KindOfWritingType::Overwrite {
             let full_answer = get_full_path(&answer2);
-            let full_filename = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| get_full_path(&of.filename))
-            });
+            let of_filename = with_state(|s| s.openfile.as_ref().map(|of| of.filename.clone()));
+            let full_filename = of_filename.and_then(|name| get_full_path(&name));
             let of_filename_empty = with_state(|s| {
                 s.openfile
                     .as_ref()

@@ -795,6 +795,50 @@ mod line_handle_tests {
         }
     }
 
+    /// Run `job` with a stack that recursion over a long chain would overflow.
+    fn with_a_small_stack(job: fn()) {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(job)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    const CHAIN_LENGTH: usize = if cfg!(miri) { 2_000 } else { 100_000 };
+
+    #[test]
+    fn dropping_a_long_line_chain_does_not_recurse() {
+        with_a_small_stack(|| {
+            let head = LineArena::new().alloc(node("head"));
+            let mut tail = head.clone();
+            for _ in 0..CHAIN_LENGTH {
+                let next = LineArena::new().alloc(node("x"));
+                next.borrow_mut().prev = Some(LinePtr::downgrade(&tail));
+                tail.borrow_mut().next = Some(next.clone());
+                tail = next;
+            }
+            // A line that something still refers to must survive with the rest.
+            let kept = tail.borrow().prev.as_ref().unwrap().upgrade().unwrap();
+            drop(head);
+            assert_eq!(kept.borrow().data, "x");
+            assert!(kept.borrow().next.is_some());
+        });
+    }
+
+    #[test]
+    fn dropping_a_long_undo_chain_does_not_recurse() {
+        with_a_small_stack(|| {
+            let mut stack: Option<Box<super::UndoStruct>> = None;
+            for _ in 0..CHAIN_LENGTH {
+                let mut item = Box::new(super::UndoStruct::default());
+                item.next = stack.take();
+                stack = Some(item);
+            }
+            drop(stack);
+        });
+    }
+
     #[test]
     fn line_data_round_trips_every_external_byte() {
         // A LineData is one already-split logical line, so a physical LF is
@@ -1139,6 +1183,21 @@ pub struct LineNode {
     pub has_anchor: bool,
 }
 
+/// Free the lines after this one in a loop.  The compiler would do it by
+/// recursion, which overflows the stack for a chain of very many lines.
+impl Drop for LineNode {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(line) = next {
+            // Stop at a line that something else still refers to.
+            let Some(node) = std::rc::Rc::into_inner(line.0) else {
+                break;
+            };
+            next = node.into_inner().next.take();
+        }
+    }
+}
+
 impl Default for LineNode {
     fn default() -> Self {
         LineNode {
@@ -1210,6 +1269,16 @@ pub struct UndoStruct {
     pub tail_x: usize,
     /// Link to the undo item for the preceding action.
     pub next: Option<Box<UndoStruct>>,
+}
+
+/// Free the older undo items in a loop, for the same reason as for LineNode.
+impl Drop for UndoStruct {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut item) = next {
+            next = item.next.take();
+        }
+    }
 }
 
 impl Default for UndoStruct {

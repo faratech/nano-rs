@@ -9,7 +9,7 @@ A faithful, line-by-line Rust port of [GNU nano](https://www.nano-editor.org/) �
 It started as a mechanical 1:1 transliteration of nano's C source — same files, same functions, same control flow — so the architecture would stay legible to anyone who knows the original. From there it grew into something you can actually use:
 
 - **Wired the skeleton up.** The first port compiled but was full of stubs. Search/replace, go-to-line, navigation, cut/copy/paste, the file browser, and the help viewer were each ported back to behavioral parity with their C originals.
-- **Got the details right.** Unicode input, cursor placement, display fill, mouse-click positioning, multibuffer via a real buffer ring, full syntax-highlight painting with lazy syntax loading, reading from a pipe, and emergency-saving modified buffers on `SIGHUP`/`SIGTERM`/crash.
+- **Got the details right.** Unicode input, cursor placement, display fill, mouse-click positioning, multibuffer via a real buffer ring, full syntax-highlight painting with lazy syntax loading, reading from a pipe, and emergency-saving modified buffers on `SIGHUP`/`SIGTERM`. An internal error (a Rust panic) saves them too, unless it struck while the editor's own state was being changed; a segmentation fault does not.
 - **Hunted the parity bugs.** A focused audit pass eliminated **57 correctness-and-parity bugs** in one sweep — restoring C-style linked-list walks in the renderer, killing per-keystroke state lookups in hot paths, and replacing every "simplified" stub that diverged from nano's behavior.
 - **Made it small and portable.** A size pass shrank the optimized release binary **4.65× (2.63 MiB → ~580 KB)** with *all* features compiled in, and CI ships static musl Linux builds and native Windows MSVC builds with a built-in self-updater.
 
@@ -84,7 +84,7 @@ The Rust modules mirror the C source file-for-file, so the [upstream nano intern
 
 A few decisions that make the C semantics work in Rust:
 
-- **Re-entrant global state** — `NanoCell(UnsafeCell<AppState>)` accessed via `with_state` / `with_state_mut`, because C functions freely call each other while "borrowing" the globals (a plain `RefCell` panics here).
+- **Global state** — `NanoCell(RefCell<AppState>)` accessed via `with_state` / `with_state_mut`. A borrow must not be held while calling a function that borrows the state itself; `scripts/check_state_borrows.py` checks this.
 - **Document as a linked list** — `Rc<RefCell<LineNode>>` with `Weak` back-pointers, walked the same way the C list is.
 - **Flag macros** — `ISSET!` / `SET!` / `UNSET!` / `TOGGLE!` stand in for the C bit-flag macros.
 - **crossterm replaces ncurses**, and `tr!(...)` stands in for gettext.

@@ -1057,9 +1057,10 @@ pub fn browse_in(inpath: &str) -> Option<String> {
 
     #[cfg(feature = "operatingdir")]
     {
-        if let Some(ref opdir) = state().operating_dir.clone() {
+        let operating_dir = with_state(|s| s.operating_dir.clone());
+        if let Some(opdir) = operating_dir {
             if outside_of_confinement(&path, false) {
-                path = opdir.clone();
+                path = opdir;
             }
         }
     }

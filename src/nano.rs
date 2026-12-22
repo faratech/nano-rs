@@ -308,6 +308,11 @@ pub fn suggest_ctrlT_ctrlZ() {
 // ---------------------------------------------------------------------------
 /* C: void restore_terminal(void) */
 pub fn restore_terminal() {
+    // Otherwise the shell receives a report for every click.
+    #[cfg(feature = "mouse")]
+    if winio::terminal_is_active() && ISSET!(USE_MOUSE) {
+        disable_mouse_support();
+    }
     #[cfg(not(feature = "tiny"))]
     if winio::terminal_is_active() {
         // Disable bracketed-paste mode (through the shared buffer, so it is
@@ -485,6 +490,14 @@ pub fn emergency_save(filename: &std::path::Path) {
 fn save_all_modified_buffers() {
     let restricted = ISSET!(RESTRICTED);
 
+    // When the help viewer is open, put the user's buffer back in its place.
+    #[cfg(feature = "help")]
+    with_state_mut(|s| {
+        if let Some(buffer) = s.buffer_behind_help.take() {
+            s.openfile = Some(buffer);
+        }
+    });
+
     // Walk the whole circle of buffers, like C's
     // `while (openfile) { ...; openfile = openfile->next; }`.
     // emergency_save writes the *current* buffer, so rotate each one in.
@@ -553,6 +566,21 @@ fn save_all_modified_buffers() {
     }
 }
 
+/// Whether the panic hook managed to save the modified buffers.
+static SAVED_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
+
+/// Save the modified buffers after a panic, when the editor state is still
+/// accessible.  It is not when the panic struck in the middle of a state update:
+/// then saving would only panic again.
+pub(crate) fn save_buffers_after_panic() {
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    if ENTERED.swap(true, Ordering::SeqCst) || !crate::global::state_is_available() {
+        return;
+    }
+    save_all_modified_buffers();
+    SAVED_AFTER_PANIC.store(true, Ordering::SeqCst);
+}
+
 /* C: void die(const char *msg, ...) */
 pub fn die(msg: &str) -> ! {
     static STABS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -595,8 +623,18 @@ pub fn disable_mouse_support() {
 
 #[cfg(feature = "mouse")]
 pub fn enable_mouse_support() {
-    use crossterm::{event::EnableMouseCapture, execute};
-    let _ = execute!(crate::winio::out(), EnableMouseCapture);
+    // Ask for clicks and wheel turns only.  Crossterm's EnableMouseCapture also
+    // makes the terminal report every movement, which nano has no use for.
+    #[cfg(unix)]
+    {
+        let _ = write!(crate::winio::out(), "\x1B[?1000h\x1B[?1006h");
+        crate::winio::flush_out();
+    }
+    #[cfg(not(unix))]
+    {
+        use crossterm::{event::EnableMouseCapture, execute};
+        let _ = execute!(crate::winio::out(), EnableMouseCapture);
+    }
 }
 
 #[cfg(feature = "mouse")]
@@ -1183,10 +1221,16 @@ extern "C" fn handle_crash(signal: libc::c_int) {
     // state, or attempt an emergency save.  Restore the display and the exact
     // pre-raw termios snapshot through the async-signal-safe fallback, emit a
     // static diagnostic, and terminate immediately.
-    const MESSAGE: &[u8] = b"nano-rs crashed; modified buffers were not saved\n";
+    const NOT_SAVED: &[u8] = b"nano-rs crashed; modified buffers were not saved\n";
+    const SAVED: &[u8] = b"nano-rs crashed\n";
+    let message = if SAVED_AFTER_PANIC.load(Ordering::SeqCst) {
+        SAVED
+    } else {
+        NOT_SAVED
+    };
     winio::signal_safe_terminal_restore();
     unsafe {
-        let _ = libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
+        let _ = libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
         libc::_exit(128 + signal);
     }
 }
@@ -1214,8 +1258,6 @@ pub(crate) fn process_pending_signal_requests() {
 /* C: void suspend_nano(int signal) */
 #[cfg(not(feature = "tiny"))]
 pub fn suspend_nano(_signal: i32) {
-    #[cfg(feature = "mouse")]
-    disable_mouse_support();
     restore_terminal();
     println!("\n");
     println!("Use \"fg\" to return to nano.");
@@ -1241,16 +1283,9 @@ pub fn do_suspend() {
 /* C: void continue_nano(int signal) */
 #[cfg(unix)]
 extern "C" fn continue_nano(_signal: libc::c_int) {
-    #[cfg(feature = "mouse")]
-    {
-        if ISSET!(USE_MOUSE) {
-            // Can't safely call enable_mouse_support from signal handler.
-        }
-    }
+    // The main loop sets up the terminal (and the mouse) again.
     #[cfg(not(feature = "tiny"))]
-    {
-        THE_WINDOW_RESIZED.store(true, Ordering::SeqCst);
-    }
+    THE_WINDOW_RESIZED.store(true, Ordering::SeqCst);
     // On tiny: put_back(KEY_FRESH) — not safe from signal handler; skip.
 }
 
@@ -1425,6 +1460,9 @@ pub fn terminal_init() {
         let _ = write!(crate::winio::out(), "\x1B[?2004h");
         crate::winio::flush_out();
     }
+    // Leaving the terminal switched the mouse off.
+    #[cfg(feature = "mouse")]
+    mouse_init();
 }
 
 // ---------------------------------------------------------------------------

@@ -53,6 +53,9 @@ jobs:
           cargo fmt --all -- --check
           cargo fmt --manifest-path vendor/crossterm-0.29.0/Cargo.toml --all -- --check
 
+      - name: Check for nested borrows of the global state
+        run: python3 scripts/check_state_borrows.py
+
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -122,6 +125,12 @@ jobs:
             --profile fast \
             --seed 0x4E414E4F \
             --artifact-dir artifacts/pty-integrity
+
+      - name: Run keystroke scenarios
+        run: |
+          python3 scripts/pty_scenarios.py \
+            --candidate ./target/release/nano \
+            --reference /usr/bin/nano
 
       - name: Upload PTY failure artifacts
         if: always()

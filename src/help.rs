@@ -761,7 +761,11 @@ pub fn show_help() {
 
     // Save the current editing buffer: wrap_help_text_into_buffer() calls
     // make_new_buffer() which replaces openfile. We restore it on exit.
-    let saved_openfile = crate::global::state_mut().openfile.take();
+    // Keep it in the global state, so that die() can find and save it.
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.buffer_behind_help = st.openfile.take();
+    });
 
     // Compose the help text from all the relevant pieces.
     help_init();
@@ -950,7 +954,10 @@ pub fn show_help() {
     // standalone — not in the buffer ring; overwriting it drops it.  Don't
     // call close_buffer_impl() here: that would pop a user buffer off the
     // ring, which the restore below would then leak.)
-    crate::global::state_mut().openfile = saved_openfile;
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.openfile = st.buffer_behind_help.take();
+    });
 
     // Restore the settings of all flags.
     STATE.with(|s| s.borrow_mut().flags = stash);

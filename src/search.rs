@@ -140,6 +140,27 @@ fn get_page_start(col: usize) -> usize {
     crate::utils::get_page_start(col)
 }
 
+/// When all lines scroll sideways together, scroll far enough to show `column`,
+/// or back to the left edge when that suffices.
+#[cfg(not(feature = "tiny"))]
+fn pan_to_column(column: usize) {
+    let (united, editwincols) = with_state(|s| (s.united_sidescroll, s.editwincols as usize));
+    if !united {
+        return;
+    }
+    // get_page_start() borrows the global state, so call it outside the update.
+    let brink = if column < editwincols.saturating_sub(CUSHION) {
+        0
+    } else {
+        get_page_start(column)
+    };
+    with_state_mut(|s| {
+        if let Some(ref mut of) = s.openfile {
+            of.brink = brink;
+        }
+    });
+}
+
 /// C: print_view_warning() — nano.c.
 #[inline]
 fn print_view_warning() {
@@ -504,8 +525,10 @@ fn strstrwrapper<D: AsRef<[u8]> + ?Sized, N: AsRef<[u8]> + ?Sized>(
             if case_sensitive {
                 if needle.is_empty() {
                     Some(from_offset.min(data.len()))
+                } else if needle.len() > data.len() {
+                    None
                 } else {
-                    let last_start = from_offset.min(data.len().saturating_sub(needle.len()));
+                    let last_start = from_offset.min(data.len() - needle.len());
                     data[..last_start.saturating_add(needle.len())]
                         .windows(needle.len())
                         .rposition(|part| part == needle)
@@ -981,21 +1004,9 @@ pub fn findnextstr(
                             s.spotlighted = true;
                             s.light_from_col = from_col;
                             s.light_to_col = to_col;
-
-                            let editwincols = s.editwincols as usize;
-                            if s.united_sidescroll && to_col < editwincols.saturating_sub(CUSHION) {
-                                if let Some(ref mut of) = s.openfile {
-                                    of.brink = 0;
-                                }
-                            } else if s.united_sidescroll {
-                                let page = get_page_start(to_col);
-                                if let Some(ref mut of) = s.openfile {
-                                    of.brink = page;
-                                }
-                            }
-
                             s.refresh_needed = true;
                         });
+                        pan_to_column(to_col);
                     }
                 }
 
@@ -1494,22 +1505,9 @@ pub fn do_replace_loop(
                 s.spotlighted = true;
                 s.light_from_col = from_col;
                 s.light_to_col = to_col;
-
-                #[cfg(not(feature = "tiny"))]
-                {
-                    let editwincols = s.editwincols as usize;
-                    if s.united_sidescroll && to_col < editwincols.saturating_sub(CUSHION) {
-                        if let Some(ref mut of) = s.openfile {
-                            of.brink = 0;
-                        }
-                    } else if s.united_sidescroll {
-                        let page = get_page_start(to_col);
-                        if let Some(ref mut of) = s.openfile {
-                            of.brink = page;
-                        }
-                    }
-                }
             });
+            #[cfg(not(feature = "tiny"))]
+            pan_to_column(to_col);
 
             edit_refresh();
 
@@ -2624,6 +2622,19 @@ mod ci_scan_tests {
         (0..=h.len() - n.len())
             .rev()
             .find(|&i| &hb[i..i + n.len()] == nb)
+    }
+
+    #[test]
+    fn case_sensitive_backward_search_skips_lines_shorter_than_the_needle() {
+        let flags = SearchFlags {
+            use_regexp: false,
+            backwards: true,
+            case_sensitive: true,
+        };
+        assert_eq!(strstrwrapper("ab", "hello", 0, None, flags), None);
+        assert_eq!(strstrwrapper("", "hello", 0, None, flags), None);
+        assert_eq!(strstrwrapper("hello", "hello", 5, None, flags), Some(0));
+        assert_eq!(strstrwrapper("ab ab", "ab", 2, None, flags), Some(0));
     }
 
     #[test]
