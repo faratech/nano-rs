@@ -271,15 +271,22 @@ fn read_file<R: std::io::Read>(file: R, is_new_file: bool, filename: &str, undoa
     crate::files::read_file_impl(file, is_new_file, filename, undoable)
 }
 
-/// C: write_file(name, stream, temporary, kind, notes) — write buffer to file.
-fn write_file_to(name: &str, temporary: bool) -> bool {
-    crate::files::write_file(name, None, temporary, KindOfWritingType::Overwrite, NONOTES)
+/// Write the buffer to an opened temporary file.  Opening it again by name
+/// would fail when an operating directory is in force.
+fn write_buffer_to_temp(name: &str, stream: std::fs::File) -> bool {
+    crate::files::write_file(
+        name,
+        Some(stream),
+        TEMPORARY,
+        KindOfWritingType::Overwrite,
+        NONOTES,
+    )
 }
 
-/// C: write_region_to_file — write marked region to a temp file.
+/// Write the marked region to an opened temporary file.
 #[cfg(not(feature = "tiny"))]
-fn write_region_to_file_to(name: &str, temporary: bool) -> bool {
-    crate::files::write_region_to_file(name, None, temporary, KindOfWritingType::Overwrite)
+fn write_region_to_temp(name: &str, stream: std::fs::File) -> bool {
+    crate::files::write_region_to_file(name, Some(stream), TEMPORARY, KindOfWritingType::Overwrite)
 }
 
 /// C: write_it_out(exiting, withprompt) — interactively save file.
@@ -472,16 +479,42 @@ pub fn indent_a_line<T: AsRef<[u8]> + ?Sized>(line: &LinePtr, indentation: &T) {
     with_state_mut(|s| {
         if let Some(ref mut f) = s.openfile {
             f.totsize += indent_len;
-            // Compensate mark position if on this line.
-            let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-            if mark_is_this && f.mark_x > 0 {
-                f.mark_x += indent_len;
-            }
-            let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-            if cur_is_this && f.current_x > 0 {
-                f.current_x += indent_len;
-                f.placewewant = xplustabs();
-            }
+        }
+    });
+    compensate_rightward(line, indent_len);
+}
+
+/// Shift the mark and the cursor when text was inserted at the start of `line`.
+#[cfg(any(not(feature = "tiny"), feature = "comment"))]
+fn compensate_rightward(line: &LinePtr, rightshift: usize) {
+    let cursor_moved = with_state_mut(|s| {
+        let Some(ref mut f) = s.openfile else {
+            return false;
+        };
+        let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
+        if mark_is_this && f.mark_x > 0 {
+            f.mark_x += rightshift;
+        }
+        let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
+        if cur_is_this && f.current_x > 0 {
+            f.current_x += rightshift;
+            return true;
+        }
+        false
+    });
+    if cursor_moved {
+        want_cursor_column();
+    }
+}
+
+/// Make the cursor's current column the desired one for vertical movements.
+/// C: openfile->placewewant = xplustabs();
+fn want_cursor_column() {
+    // Compute the column first: xplustabs() borrows the global state itself.
+    let column = xplustabs();
+    with_state_mut(|s| {
+        if let Some(ref mut f) = s.openfile {
+            f.placewewant = column;
         }
     });
 }
@@ -620,27 +653,23 @@ pub fn length_of_white<T: AsRef<[u8]> + ?Sized>(text: &T) -> usize {
 
 /* C: void compensate_leftward(linestruct *line, size_t leftshift) */
 pub fn compensate_leftward(line: &LinePtr, leftshift: usize) {
-    with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-            if mark_is_this {
-                if f.mark_x < leftshift {
-                    f.mark_x = 0;
-                } else {
-                    f.mark_x -= leftshift;
-                }
-            }
-            let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-            if cur_is_this {
-                if f.current_x < leftshift {
-                    f.current_x = 0;
-                } else {
-                    f.current_x -= leftshift;
-                }
-                f.placewewant = xplustabs();
-            }
+    let cursor_moved = with_state_mut(|s| {
+        let Some(ref mut f) = s.openfile else {
+            return false;
+        };
+        let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
+        if mark_is_this {
+            f.mark_x = f.mark_x.saturating_sub(leftshift);
         }
+        let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
+        if cur_is_this {
+            f.current_x = f.current_x.saturating_sub(leftshift);
+        }
+        cur_is_this
     });
+    if cursor_moved {
+        want_cursor_column();
+    }
 }
 
 /* C: void unindent_a_line(linestruct *line, size_t indent_len) */
@@ -791,17 +820,9 @@ pub fn comment_line<T: AsRef<[u8]> + ?Sized>(
             with_state_mut(|s| {
                 if let Some(ref mut f) = s.openfile {
                     f.totsize += pre_len + post_len;
-                    let mark_is_this = f.mark.as_ref().map(|m| m.as_ptr()) == Some(line.as_ptr());
-                    if mark_is_this && f.mark_x > 0 {
-                        f.mark_x += pre_len;
-                    }
-                    let cur_is_this = f.current.as_ref().map(|c| c.as_ptr()) == Some(line.as_ptr());
-                    if cur_is_this && f.current_x > 0 {
-                        f.current_x += pre_len;
-                        f.placewewant = xplustabs();
-                    }
                 }
             });
+            compensate_rightward(line, pre_len);
             true
         }
         UndoType::Preflight => {
@@ -1127,7 +1148,8 @@ pub fn do_undo() {
 
     // Extract only the Copy scalars from the undo record — do NOT ptr::read the full struct
     // (it owns Box/String/Rc fields; a bitwise copy + Drop = double-free).
-    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, u_wassize) = unsafe {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, mut u_wassize) = unsafe {
         let u = &*u_ptr;
         (
             u.r#type,
@@ -1286,7 +1308,10 @@ pub fn do_undo() {
                 }
                 do_undo();
             }
-            return;
+            // The group is undone as a whole: finish with its first record.
+            if let Some(size) = current_undo_scalars().map(|(_, _, sizes)| sizes.0) {
+                u_wassize = size;
+            }
         }
         UndoType::Zap => {
             undidmsg = Some(tr!("erasure"));
@@ -1447,6 +1472,19 @@ pub fn do_undo() {
 #[cfg(feature = "tiny")]
 pub fn do_undo() {}
 
+/// The record at the undo cursor: its address, (head_lineno, head_x), and
+/// (wassize, newsize).
+#[cfg(all(not(feature = "tiny"), feature = "wrapping"))]
+#[allow(clippy::type_complexity)]
+fn current_undo_scalars() -> Option<(*mut UndoStruct, (isize, usize), (usize, usize))> {
+    let ptr = with_state(|s| s.openfile.as_ref().map(|f| f.current_undo))?;
+    if ptr.is_null() {
+        return None;
+    }
+    let u = unsafe { &*ptr };
+    Some((ptr, (u.head_lineno, u.head_x), (u.wassize, u.newsize)))
+}
+
 /// Advance openfile.current_undo to the next (older) item in the stack.
 #[cfg(not(feature = "tiny"))]
 fn advance_current_undo() {
@@ -1484,7 +1522,8 @@ pub fn do_redo() {
     // Find the item before current_undo in the chain (the item to redo).  Each
     // candidate pointer is obtained through `as_deref_mut`, because redo may
     // swap owned fields in the selected record.
-    let (has_undo, u_ptr): (bool, *mut UndoStruct) = with_state_mut(|s| {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (has_undo, mut u_ptr): (bool, *mut UndoStruct) = with_state_mut(|s| {
         let Some(f) = s.openfile.as_mut() else {
             return (false, std::ptr::null_mut());
         };
@@ -1531,7 +1570,8 @@ pub fn do_redo() {
     }
 
     // Extract only Copy scalars; never ptr::read the full struct.
-    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, u_newsize) = unsafe {
+    #[cfg_attr(not(feature = "wrapping"), allow(unused_mut))]
+    let (u_type, u_xflags, u_head_lineno, u_head_x, u_tail_lineno, u_tail_x, mut u_newsize) = unsafe {
         let u = &*u_ptr;
         (
             u.r#type,
@@ -1652,11 +1692,15 @@ pub fn do_redo() {
                 }
                 do_redo();
             }
-            // Recursive redos can reborrow the undo chain, so use the scalars
-            // copied before recursion instead of dereferencing the old cursor.
-            goto_line_posx(u_head_lineno, u_head_x);
-            ensure_firstcolumn_is_aligned();
-            return;
+            // The group is redone as a whole: finish with its last record, which
+            // says where the cursor was after the wrapping.  Recursive redos can
+            // reborrow the undo chain, so don't use the old cursor any more.
+            if let Some((ptr, head, sizes)) = current_undo_scalars() {
+                u_ptr = ptr;
+                u_newsize = sizes.1;
+                goto_line_posx(head.0, head.1);
+                ensure_firstcolumn_is_aligned();
+            }
         }
         #[cfg(feature = "wrapping")]
         UndoType::SplitEnd => {
@@ -2000,148 +2044,23 @@ pub fn do_enter() {
 // Section 7: inject — insert string at cursor
 // ---------------------------------------------------------------------------
 
-/* C: void inject(char *buf, size_t buf_len) */
+/// Insert the given text at the cursor, never splitting a character.
 pub fn inject<T: AsRef<[u8]> + ?Sized>(buf: &T, buf_len: usize) {
     let bytes = buf.as_ref();
     let insertion_end = safe_edit_boundary(bytes, buf_len.min(bytes.len()));
-    let raw_insertion = &bytes[..insertion_end];
-    if raw_insertion.is_empty() {
+    if insertion_end == 0 {
         return;
     }
-    let insertion = LineData::from_external(raw_insertion);
 
-    let (current_line, requested_x) = with_state(|s| {
-        let f = s.openfile.as_ref().expect("an open buffer");
-        (f.current.clone().expect("a current line"), f.current_x)
-    });
-
-    // Keep malformed restored state or a partially ported caller from making
-    // splitting a valid UTF-8 scalar or leaving the cursor beyond end-of-line.
-    let current_x = {
-        let line = current_line.borrow();
-        safe_edit_boundary(&line.data, requested_x)
-    };
-    if current_x != requested_x {
-        with_state_mut(|s| {
-            if let Some(ref mut f) = s.openfile {
-                f.current_x = current_x;
-            }
-        });
-    }
-
-    #[cfg(not(feature = "tiny"))]
-    let continues_previous_add = with_state(|s| {
-        let Some(f) = s.openfile.as_ref() else {
-            return false;
-        };
-        if f.last_action != UndoType::Add || f.current_undo.is_null() {
-            return false;
-        }
-
-        let lineno = current_line.borrow().lineno;
-        // SAFETY: current_undo points into this buffer's owned undo chain.  A
-        // non-null pointer paired with last_action == Add is the active record.
-        let undo = unsafe { &*f.current_undo };
-        undo.r#type == UndoType::Add && undo.tail_lineno == lineno && undo.tail_x == current_x
-    });
-
-    #[cfg(not(feature = "tiny"))]
-    {
-        if !continues_previous_add {
-            add_undo(UndoType::Add, None);
-        }
-    }
-
-    {
-        let mut node = current_line.borrow_mut();
-        let mut data = node.data.clone();
-        if current_x <= data.len() {
-            data.insert_str(current_x, &insertion);
-        } else {
-            data.push_str(&insertion);
-        }
-        node.data = data;
-    }
-
-    let insertion_len = insertion.len();
-    let insertion_chars = mbstrlen(&insertion);
-    let new_x = current_x + insertion_len;
     with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            f.current_x = new_x;
-            f.totsize += insertion_chars;
-        }
-    });
-
-    // Adjust mark if it is on the current line at or after the insertion point.
-    #[cfg(not(feature = "tiny"))]
-    {
-        let mark_adjust = with_state(|s| {
-            let f = s.openfile.as_ref()?;
-            let mark = f.mark.as_ref()?;
-            if mark.as_ptr() == current_line.as_ptr() && f.mark_x > current_x {
-                Some(f.mark_x + insertion_len)
-            } else {
-                None
-            }
-        });
-        if let Some(new_mark_x) = mark_adjust {
-            with_state_mut(|s| {
-                if let Some(ref mut f) = s.openfile {
-                    f.mark_x = new_mark_x;
-                }
-            });
-        }
-    }
-
-    // Handle magic last line.
-    let (is_filebot, no_newlines) = with_state(|s| {
-        let f = s.openfile.as_ref().expect("an open buffer");
-        let is_bot =
-            f.filebot.as_ref().map(|b| b.as_ptr()) == f.current.as_ref().map(|c| c.as_ptr());
-        (
-            is_bot,
-            s.flags[flag_index(NO_NEWLINES)] & flag_mask(NO_NEWLINES) != 0,
-        )
-    });
-
-    if is_filebot && !no_newlines {
-        new_magicline();
-        #[cfg(not(feature = "tiny"))]
+        if let Some(f) = s.openfile.as_mut()
+            && let Some(line) = f.current.clone()
         {
-            let ptr = with_state(|s| s.openfile.as_ref().map(|f| f.current_undo))
-                .unwrap_or(std::ptr::null_mut());
-            if !ptr.is_null() {
-                unsafe {
-                    (*ptr).xflags |= INCLUDED_LAST_LINE;
-                }
-            }
-        }
-    }
-
-    let new_placewewant = xplustabs();
-    with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            f.placewewant = new_placewewant;
+            f.current_x = safe_edit_boundary(&line.borrow().data, f.current_x);
         }
     });
 
-    #[cfg(not(feature = "tiny"))]
-    update_undo(UndoType::Add);
-
-    #[cfg(feature = "color")]
-    {
-        let cur_line = with_state(|s| s.openfile.as_ref().and_then(|f| f.current.clone()));
-        if let Some(ref ln) = cur_line {
-            check_the_multis(ln);
-        }
-    }
-
-    set_modified();
-
-    with_state_mut(|s| {
-        s.refresh_needed = true;
-    });
+    crate::nano::inject(&bytes[..insertion_end]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2478,10 +2397,11 @@ fn fill_undo_fields(action: UndoType, thisline: &LinePtr, current_x: usize, mess
             }
         }
 
-        // Update last_action.
+        // Update last_action; a Back or Del may have become a Join above.
+        let final_action = u.r#type;
         with_state_mut(|s| {
             if let Some(ref mut f) = s.openfile {
-                f.last_action = action;
+                f.last_action = final_action;
             }
         });
     }
@@ -3326,6 +3246,11 @@ pub fn rewrap_paragraph(line: &mut LinePtr, lead_string: &LineData, lead_len: us
             break;
         }
         let line_len = line_data.len();
+        // The lead comes from the paragraph's second line, so it can be longer
+        // than all of the text; then there is nothing left to wrap.
+        if lead_len > line_len {
+            break;
+        }
         let lead_width = wideness(&line_data, lead_len);
         let break_pos = break_line(
             &line_data[lead_len..],
@@ -3453,6 +3378,22 @@ pub fn justify_text(whole_buffer: bool) {
             let (sl, sx, el, ex) = {
                 // Adjust region: recede over blanks at start, advance over blanks at end.
                 let (s_lineno, mut sx_v, e_lineno, mut ex_v) = get_region();
+
+                // When the marked region is empty, do nothing.
+                if s_lineno == e_lineno && sx_v == ex_v {
+                    statusline(MessageType::Ahem, tr!("Selection is empty"));
+                    let undotop_next_ptr = with_state(|s| {
+                        s.openfile
+                            .as_ref()
+                            .and_then(|f| f.undotop.as_deref())
+                            .and_then(|u| u.next.as_deref())
+                            .map(|b| b as *const UndoStruct)
+                            .unwrap_or(std::ptr::null())
+                    });
+                    discard_until(undotop_next_ptr);
+                    return;
+                }
+
                 let (Some(sl_ptr), Some(el_ptr)) = (
                     get_line_from_number(s_lineno as isize),
                     get_line_from_number(e_lineno as isize),
@@ -3487,20 +3428,6 @@ pub fn justify_text(whole_buffer: bool) {
 
                 (sl_ptr, sx_v, el_ptr, ex_v)
             };
-
-            if sl.as_ptr() == el.as_ptr() && sx == ex {
-                statusline(MessageType::Ahem, tr!("Selection is empty"));
-                let undotop_next_ptr = with_state(|s| {
-                    s.openfile
-                        .as_ref()
-                        .and_then(|f| f.undotop.as_deref())
-                        .and_then(|u| u.next.as_deref())
-                        .map(|b| b as *const UndoStruct)
-                        .unwrap_or(std::ptr::null())
-                });
-                discard_until(undotop_next_ptr);
-                return;
-            }
 
             // Find the sample line for leading-part determination.
             let mut sampleline = sl.clone();
@@ -3634,6 +3561,9 @@ pub fn justify_text(whole_buffer: bool) {
                 }
             }
 
+            // Keep as much of the marked region onscreen as possible.
+            state_mut().focusing = false;
+
             // C never touches line anchors while a mark is set; the port
             // used to wipe current's anchor here unconditionally (#64).
             add_undo(UndoType::Paste, None);
@@ -3666,8 +3596,6 @@ pub fn justify_text(whole_buffer: bool) {
                         f.mark_x = bottom_x;
                     }
                 });
-            } else {
-                state_mut().focusing = false;
             }
 
             add_undo(UndoType::CoupleEnd, Some("justification"));
@@ -3722,14 +3650,16 @@ pub fn justify_text(whole_buffer: bool) {
         &mut linecount,
     );
 
-    #[cfg(not(feature = "tiny"))]
-    add_undo(UndoType::CoupleEnd, Some("justification"));
-
     set_cutbuffer(was_cutbuffer);
 
+    // Return to the original line before closing the undo couple, because
+    // that records where a redo puts the cursor.
     #[cfg(not(feature = "tiny"))]
-    if !has_mark && whole_buffer {
-        goto_line_posx(was_the_linenumber, 0);
+    {
+        if !has_mark && whole_buffer {
+            goto_line_posx(was_the_linenumber, 0);
+        }
+        add_undo(UndoType::CoupleEnd, Some("justification"));
     }
 
     if whole_buffer {
@@ -3825,6 +3755,7 @@ fn prepare_justify_region(
         });
         with_state_mut(|s| {
             if let Some(ref mut f) = s.openfile {
+                f.current = Some(firstline);
                 f.current_x = filebot_end;
             }
         });
@@ -3857,13 +3788,14 @@ fn prepare_justify_region(
     let start_x = 0usize;
 
     let (endline, end_x) = if whole_buffer {
-        let fb = with_state(|s| {
+        let filebot = with_state(|s| {
             s.openfile
                 .as_ref()
                 .and_then(|f| f.filebot.clone())
                 .expect("a bottom line")
         });
-        (fb, 0usize)
+        let end = filebot.borrow().data.len();
+        (filebot, end)
     } else {
         let mut el = startline.clone();
         for _ in 1..*linecount {
@@ -4343,23 +4275,25 @@ pub fn fix_spello(word: &str) -> bool {
             .expect("a current line")
     });
     let was_firstcolumn = with_state(|s| s.openfile.as_ref().map(|f| f.firstcolumn).unwrap_or(0));
-    let was_x = with_state(|s| s.openfile.as_ref().map(|f| f.current_x).unwrap_or(0));
+    let mut was_x = with_state(|s| s.openfile.as_ref().map(|f| f.current_x).unwrap_or(0));
     let mut proceed = false;
+
+    // Remember the region now: the searching below moves the cursor inside it.
+    #[cfg(not(feature = "tiny"))]
+    let marked_region = if with_state(|s| s.openfile.as_ref().is_some_and(|f| f.mark.is_some())) {
+        let Some((top, top_x, bot, bot_x)) = get_region_as_lines_coords() else {
+            return false;
+        };
+        Some((mark_is_before_cursor(), top, top_x, bot, bot_x))
+    } else {
+        None
+    };
 
     #[cfg(not(feature = "tiny"))]
     {
-        let in_mark = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .map(|f| f.mark.is_some())
-                .unwrap_or(false)
-        });
-        if in_mark {
-            let Some((top, top_x, bot, bot_x)) = get_region_as_lines_coords() else {
-                return false;
-            };
-            let right_side_up = mark_is_before_cursor();
-            if right_side_up {
+        if let Some((right_side_up, top, top_x, bot, bot_x)) = &marked_region {
+            let (top_x, bot_x) = (*top_x, *bot_x);
+            if *right_side_up {
                 with_state_mut(|s| {
                     if let Some(ref mut f) = s.openfile {
                         f.current = Some(top.clone());
@@ -4441,8 +4375,7 @@ pub fn fix_spello(word: &str) -> bool {
 
         let answer = state().answer.clone();
         if proceed && word != answer {
-            let mut was_x_mut = was_x;
-            do_replace_loop(word, true, &was_current, &mut was_x_mut);
+            do_replace_loop(word, true, &was_current, &mut was_x);
             statusbar(tr!("Next word..."));
             napms(400);
         }
@@ -4451,18 +4384,8 @@ pub fn fix_spello(word: &str) -> bool {
     // Restore cursor position and viewport.
     #[cfg(not(feature = "tiny"))]
     {
-        let in_mark = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .map(|f| f.mark.is_some())
-                .unwrap_or(false)
-        });
-        if in_mark {
-            // Restore mark and cursor.
-            let right_side_up = mark_is_before_cursor();
-            let Some((top, top_x, _bot, _bot_x)) = get_region_as_lines_coords() else {
-                return proceed;
-            };
+        if let Some((right_side_up, top, top_x, _, _)) = marked_region {
+            // Restore the (compensated) end points of the marked region.
             if right_side_up {
                 with_state_mut(|s| {
                     if let Some(ref mut f) = s.openfile {
@@ -4539,7 +4462,7 @@ fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
 /* C: void spell_check(const char *tempfile_name) */
 #[cfg(feature = "speller")]
 pub fn spell_check(tempfile_name: &str) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     if cfg!(not(unix)) {
         statusline(
@@ -4551,114 +4474,48 @@ pub fn spell_check(tempfile_name: &str) {
 
     statusbar(tr!("Invoking spell checker..."));
 
-    // Run: cat tempfile | hunspell -l | sort -f | uniq
-    // (C reports tempfile/pipe failures via statusline ALERT and aborts.)
-    let hunspell_output = match std::fs::File::open(tempfile_name) {
-        Ok(f) => speller_command("hunspell")
-            .and_then(|mut hunspell| hunspell.arg("-l").stdin(Stdio::from(f)).output()),
-        Err(e) => {
+    // Use 'hunspell'; when that isn't installed, fall back to 'spell'.
+    let checked = std::fs::File::open(tempfile_name).and_then(|input| {
+        speller_command("hunspell")
+            .map(|mut hunspell| {
+                hunspell.arg("-l");
+                hunspell
+            })
+            .or_else(|_| speller_command("spell"))?
+            .stdin(input)
+            .output()
+    });
+    let (found_words, speller_failed) = match checked {
+        Ok(output) => (output.stdout, !output.status.success()),
+        Err(_) => (Vec::new(), true),
+    };
+
+    // Use -f to mix upper and lower case.  As sort reads all of its input
+    // before it writes anything, feeding it first cannot block.
+    let sorted = speller_command("sort").and_then(|mut sort| {
+        use std::io::Write;
+        let mut child = sort
+            .arg("-f")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&found_words)?;
+        }
+        child.wait_with_output()
+    });
+    let misspellings = match sorted {
+        Ok(output) if output.status.success() => output.stdout,
+        _ => {
             statusline(
                 MessageType::Alert,
-                &format!(tr!("Error invoking \"hunspell\": {}"), e),
+                &format!(tr!("Error invoking '{}'"), "sort"),
             );
             return;
         }
     };
-
-    let spell_output = match hunspell_output {
-        Ok(o) if o.status.success() || o.status.code().unwrap_or(-1) <= 1 => o.stdout,
-        _ => {
-            // Fall back to 'spell'.  The tempfile can legitimately have
-            // vanished between the two opens, so check again.
-            let infile = match std::fs::File::open(tempfile_name) {
-                Ok(f) => f,
-                Err(e) => {
-                    statusline(
-                        MessageType::Alert,
-                        &format!(tr!("Error invoking \"spell\": {}"), e),
-                    );
-                    return;
-                }
-            };
-            match speller_command("spell")
-                .and_then(|mut spell| spell.stdin(Stdio::from(infile)).output())
-            {
-                Ok(o) => o.stdout,
-                Err(e) => {
-                    statusline(
-                        MessageType::Alert,
-                        &format!(tr!("Error invoking \"spell\": {}"), e),
-                    );
-                    return;
-                }
-            }
-        }
-    };
-
-    // Sort the misspelled words.
-    let sort_output = {
-        use std::io::Write;
-        let mut sort_proc = match speller_command("sort").and_then(|mut sort| {
-            sort.arg("-f")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error invoking \"sort\": {}"), e),
-                );
-                return;
-            }
-        };
-        if let Some(ref mut stdin) = sort_proc.stdin {
-            let _ = stdin.write_all(&spell_output);
-        }
-        match sort_proc.wait_with_output() {
-            Ok(o) => o.stdout,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error reading from sort: {}"), e),
-                );
-                return;
-            }
-        }
-    };
-
-    // Unique the sorted list.
-    let uniq_output = {
-        use std::io::Write;
-        let mut uniq_proc = match speller_command("uniq")
-            .and_then(|mut uniq| uniq.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn())
-        {
-            Ok(p) => p,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error invoking \"uniq\": {}"), e),
-                );
-                return;
-            }
-        };
-        if let Some(ref mut stdin) = uniq_proc.stdin {
-            let _ = stdin.write_all(&sort_output);
-        }
-        match uniq_proc.wait_with_output() {
-            Ok(o) => o.stdout,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error reading from uniq: {}"), e),
-                );
-                return;
-            }
-        }
-    };
-
-    let misspellings = String::from_utf8_lossy(&uniq_output);
+    let misspellings = String::from_utf8_lossy(&misspellings);
 
     // Save/restore flag states for case-sensitive forward non-regex search.
     let stash = state().flags;
@@ -4666,10 +4523,13 @@ pub fn spell_check(tempfile_name: &str) {
     UNSET!(BACKWARDS_SEARCH);
     UNSET!(USE_REGEXP);
 
-    for word in misspellings.split(|c| c == '\r' || c == '\n') {
-        if word.is_empty() {
+    let mut previous = "";
+    for word in misspellings.split(['\r', '\n']) {
+        // Offer each word just once.
+        if word.is_empty() || word == previous {
             continue;
         }
+        previous = word;
         if !fix_spello(word) {
             break;
         }
@@ -4677,7 +4537,15 @@ pub fn spell_check(tempfile_name: &str) {
 
     state_mut().flags = stash;
     state_mut().refresh_needed = true;
-    statusline(MessageType::Remark, tr!("Finished checking spelling"));
+
+    if speller_failed {
+        statusline(
+            MessageType::Alert,
+            &format!(tr!("Error invoking '{}'"), "spell"),
+        );
+    } else {
+        statusline(MessageType::Remark, tr!("Finished checking spelling"));
+    }
 }
 
 /* C: void do_spell(void) */
@@ -4689,7 +4557,7 @@ pub fn do_spell() {
         return;
     }
 
-    let (temp_name, _stream) = match crate::files::safe_tempfile() {
+    let (temp_name, stream) = match crate::files::safe_tempfile() {
         Some(pair) => pair,
         None => {
             statusline(
@@ -4710,14 +4578,14 @@ pub fn do_spell() {
                 .unwrap_or(false)
         });
         if in_mark {
-            okay = write_region_to_file_to(&temp_name, TEMPORARY);
+            okay = write_region_to_temp(&temp_name, stream);
         } else {
-            okay = write_file_to(&temp_name, TEMPORARY);
+            okay = write_buffer_to_temp(&temp_name, stream);
         }
     }
     #[cfg(feature = "tiny")]
     {
-        okay = write_file_to(&temp_name, TEMPORARY);
+        okay = write_buffer_to_temp(&temp_name, stream);
     }
 
     if !okay {
@@ -4764,8 +4632,6 @@ pub fn do_spell() {
 /* C: void do_linter(void) */
 #[cfg(feature = "linter")]
 pub fn do_linter() {
-    use std::process::{Command, Stdio};
-
     state_mut().ran_a_tool = true;
 
     if in_restricted_mode() {
@@ -4832,56 +4698,52 @@ pub fn do_linter() {
     statusbar(tr!("Invoking linter..."));
 
     let args = construct_argument_list(&linter_cmd, &filename);
-    let output = match Command::new(&args[0])
-        .args(&args[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            statusline(MessageType::Alert, &format!(tr!("Could not fork: {}"), e));
+    let (mut reader, mut child) = match spawn_with_joined_output(&args) {
+        Ok(pair) => pair,
+        Err(_) => {
+            statusline(
+                MessageType::Alert,
+                &format!(tr!("Error invoking '{}'"), linter_cmd),
+            );
             return;
         }
     };
 
-    let exit_code = output.status.code();
-    let combined = {
-        let mut s = output.stdout.clone();
-        s.extend_from_slice(&output.stderr);
-        String::from_utf8_lossy(&s).to_string()
-    };
+    let mut lintings = Vec::new();
+    let read_result = std::io::Read::read_to_end(&mut reader, &mut lintings);
+    drop(reader);
+    let exit_code = child.wait().ok().and_then(|status| status.code());
 
-    // A linter killed by a signal has no exit code; C's treat() treats that
-    // as an invocation error instead of parsing whatever partial output it
-    // left behind.
-    if exit_code.is_none() || exit_code > Some(2) {
+    // A linter that was killed by a signal has no exit code.
+    if exit_code.is_none_or(|code| code > 2) {
         statusline(
             MessageType::Alert,
-            &format!(tr!("Error invoking '{}'"), args[0]),
+            &format!(tr!("Error invoking '{}'"), linter_cmd),
+        );
+        return;
+    } else if let Err(e) = read_result {
+        statusline(
+            MessageType::Alert,
+            &format!(tr!("Error reading pipe: {}"), e),
         );
         return;
     }
 
-    // Parse linter output: "filename:line:col: message" or "filename:line:col,col: message".
-    let mut lints: Vec<LintEntry> = Vec::new();
-    for line in combined.lines() {
-        if let Some(entry) = parse_lint_line(line) {
-            lints.push(entry);
-        }
-    }
+    let mut lints: Vec<LintEntry> = String::from_utf8_lossy(&lintings)
+        .split(['\r', '\n'])
+        .filter_map(parse_lint_line)
+        .collect();
 
     if lints.is_empty() {
         statusline(
             MessageType::Remark,
-            &format!(tr!("Got 0 parsable lines from command: {}"), linter_cmd),
+            &format!(tr!("Zero messages from '{}'"), linter_cmd),
         );
         return;
     }
 
     let helpless = ISSET!(NO_HELP);
-    let editwinrows = state().editwinrows;
-    if helpless && editwinrows > 5 {
+    if helpless && crate::winio::screen_rows() > 5 {
         UNSET!(NO_HELP);
         window_init();
     }
@@ -4898,44 +4760,25 @@ pub fn do_linter() {
             break;
         }
 
-        // When the message is for a different file, switch to (or open)
-        // that file's buffer first (C: the openfile->next walk in do_linter).
-        #[cfg(feature = "multibuffer")]
         if last_shown != Some(cur_idx) {
-            let entry_filename = lints[cur_idx].filename.clone();
-            let current_name = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|f| f.filename.clone())
-                    .unwrap_or_default()
-            });
-            if !entry_filename.is_empty() && entry_filename != current_name {
-                if !crate::files::rotate_to_buffer_named(&entry_filename) {
-                    let choice = ask_user(
-                        false,
-                        &format!(
-                            tr!("This message is for unopened file {}, open it in a new buffer?"),
-                            entry_filename
-                        ),
-                    );
-                    state_mut().currmenu = MLINTER;
-                    if choice == CANCEL {
-                        statusbar(tr!("Cancelled"));
+            match go_to_buffer_for(&lints[cur_idx].filename) {
+                LintTarget::Ready => {}
+                LintTarget::Cancelled => {
+                    statusbar(tr!("Cancelled"));
+                    break;
+                }
+                LintTarget::Unwanted => {
+                    // Discard the messages for an unwanted file.
+                    let unwanted = lints[cur_idx].filename.clone();
+                    let mut rest = lints.split_off(cur_idx);
+                    rest.retain(|lint| lint.filename != unwanted);
+                    let nothing_is_left = rest.is_empty();
+                    lints.append(&mut rest);
+                    if nothing_is_left {
+                        statusline(MessageType::Remark, tr!("No messages for this file"));
                         break;
-                    } else if choice == YES {
-                        crate::files::open_buffer_impl(&entry_filename, true);
-                    } else {
-                        // C: drop ALL messages for the declined file (not just the
-                        // consecutive run), then resume at the first remaining one.
-                        lints.retain(|l| l.filename != entry_filename);
-                        if lints.is_empty() {
-                            statusline(MessageType::Remark, tr!("No messages for this file"));
-                            break;
-                        }
-                        cur_idx = 0;
-                        last_shown = None;
-                        continue;
                     }
+                    continue;
                 }
             }
         }
@@ -5038,14 +4881,76 @@ pub fn do_linter() {
     if helpless {
         SET!(NO_HELP);
         window_init();
-        state_mut().refresh_needed = true;
+        with_state_mut(|s| {
+            s.lastmessage = MessageType::Vacuum;
+            s.refresh_needed = true;
+        });
     }
 
-    with_state_mut(|s| {
-        s.lastmessage = MessageType::Vacuum;
-        s.currmenu = MMOST;
-    });
+    state_mut().currmenu = MMOST;
     titlebar(None);
+}
+
+/// Start the given command, with its standard output and standard error going
+/// into a single pipe, so that their lines stay in order.
+#[cfg(feature = "linter")]
+fn spawn_with_joined_output(
+    args: &[String],
+) -> std::io::Result<(std::io::PipeReader, std::process::Child)> {
+    let (reader, writer) = std::io::pipe()?;
+    let child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    Ok((reader, child))
+}
+
+/// Whether the file that a linter message is about is now in the current buffer.
+#[cfg(feature = "linter")]
+enum LintTarget {
+    Ready,
+    #[cfg_attr(not(feature = "multibuffer"), allow(dead_code))]
+    Cancelled,
+    Unwanted,
+}
+
+/// Make the buffer with the given file the current one.  When there is no such
+/// buffer, ask whether to open the file.
+#[cfg(feature = "linter")]
+fn go_to_buffer_for(filename: &str) -> LintTarget {
+    let wanted = crate::files::get_full_path_buf(std::path::Path::new(filename));
+    let current = with_state(|s| s.openfile.as_ref().and_then(|f| f.fullname.clone()));
+
+    let wanted = match (wanted, current) {
+        (Some(wanted), Some(current)) if wanted != current => wanted,
+        _ => return LintTarget::Ready,
+    };
+
+    #[cfg(feature = "multibuffer")]
+    {
+        if crate::files::rotate_to_buffer_named(&wanted) {
+            return LintTarget::Ready;
+        }
+
+        let choice = ask_user(
+            YESORNO,
+            &format!(tr!("Message for '{}'. Open this file? "), filename),
+        );
+        state_mut().currmenu = MLINTER;
+        if choice == CANCEL {
+            return LintTarget::Cancelled;
+        } else if choice == YES {
+            crate::files::open_buffer_impl(filename, true);
+            crate::files::prepare_for_display();
+            return LintTarget::Ready;
+        }
+    }
+    #[cfg(not(feature = "multibuffer"))]
+    let _ = wanted;
+
+    LintTarget::Unwanted
 }
 
 /// One parsed lint diagnostic.
@@ -5057,33 +4962,43 @@ struct LintEntry {
     msg: String,
 }
 
-/// Parse one line of linter output in the format "filename:line:col: message".
+/// Parse one line of linter output in the format "filename:line:column: message",
+/// where ":column" may be absent or be ",column" instead.
 #[cfg(feature = "linter")]
 fn parse_lint_line(line: &str) -> Option<LintEntry> {
-    let (location, msg) = line.split_once(": ")?;
-
-    fn split_number(text: &str) -> Option<(&str, isize)> {
-        let separator = text.rfind(':')?;
-        let number = text[separator + 1..].split(',').next()?.parse().ok()?;
-        Some((&text[..separator], number))
+    fn leading_number(text: &str) -> isize {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        text[..digits].parse().unwrap_or(0)
     }
 
-    let (before_last, last_number) = split_number(location)?;
-    let (filename, lineno, colno) = match split_number(before_last) {
-        Some((filename, line_number)) => (filename, line_number, last_number),
-        None => (before_last, last_number, 1),
-    };
-    if lineno <= 0 {
-        return None;
+    fn parse_location(location: &str) -> Option<(&str, isize, isize)> {
+        let (before, last) = location.trim_end_matches(':').rsplit_once(':')?;
+        if last.contains(' ') {
+            return None;
+        }
+        if let Some((filename, middle)) = before.rsplit_once(':') {
+            if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((filename, leading_number(middle), leading_number(last)));
+            }
+        }
+        let column = last.split_once(',').map_or(1, |(_, c)| leading_number(c));
+        Some((before, leading_number(last), column))
     }
-    let colno = if colno <= 0 { 1 } else { colno };
 
-    Some(LintEntry {
-        filename: filename.to_string(),
-        lineno,
-        colno,
-        msg: msg.to_string(),
-    })
+    // Normally a colon separates the location from the message, but a blank
+    // will do.
+    [line.split_once(": "), line.split_once(' ')]
+        .into_iter()
+        .flatten()
+        .find_map(|(location, msg)| {
+            let (filename, lineno, colno) = parse_location(location)?;
+            (lineno > 0 && !filename.is_empty()).then(|| LintEntry {
+                filename: filename.to_string(),
+                lineno,
+                colno: colno.max(1),
+                msg: msg.to_string(),
+            })
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -5132,7 +5047,7 @@ pub fn do_formatter() {
         }
     });
 
-    let (temp_name, _stream) = match crate::files::safe_tempfile() {
+    let (temp_name, stream) = match crate::files::safe_tempfile() {
         Some(pair) => pair,
         None => {
             statusline(MessageType::Alert, tr!("Error writing temp file"));
@@ -5140,7 +5055,7 @@ pub fn do_formatter() {
         }
     };
 
-    let okay = write_file_to(&temp_name, TEMPORARY);
+    let okay = write_buffer_to_temp(&temp_name, stream);
 
     if !okay {
         statusline(MessageType::Alert, tr!("Error writing temp file"));
@@ -5605,6 +5520,23 @@ mod tests {
         assert_eq!(unc.msg, "warning");
     }
 
+    #[cfg(feature = "linter")]
+    #[test]
+    fn lint_parser_accepts_the_forms_that_nano_does() {
+        let parse = |line| parse_lint_line(line).map(|l| (l.filename, l.lineno, l.colno, l.msg));
+        let some = |name: &str, line, column, text: &str| {
+            Some((name.to_string(), line, column, text.to_string()))
+        };
+
+        assert_eq!(parse("a.py:3,9: comma"), some("a.py", 3, 9, "comma"));
+        assert_eq!(parse("a.py:3:9 no colon"), some("a.py", 3, 9, "no colon"));
+        assert_eq!(parse("a.sh:7:0: zero"), some("a.sh", 7, 1, "zero"));
+        assert_eq!(parse("a.sh:7 see: this"), some("a.sh", 7, 1, "see: this"));
+        assert_eq!(parse("a.sh:0:1: line zero"), None);
+        assert_eq!(parse("make: *** [all] Error 1"), None);
+        assert_eq!(parse(""), None);
+    }
+
     fn buffer_with_line(data: &str, current_x: usize) -> (Box<OpenFileStruct>, LinePtr) {
         let line = crate::nano::make_new_node(None);
         line.borrow_mut().data = LineData::from_utf8(data);
@@ -5629,6 +5561,7 @@ mod tests {
             s.flags[flag_index(NO_NEWLINES)] |= flag_mask(NO_NEWLINES);
             s.flags[flag_index(ZERO)] |= flag_mask(ZERO);
             s.editwincols = 80;
+            s.tabsize = 8;
             s.editwinrows = 24;
         });
         line
@@ -5656,6 +5589,7 @@ mod tests {
             s.flags[flag_index(NO_NEWLINES)] |= flag_mask(NO_NEWLINES);
             s.flags[flag_index(ZERO)] |= flag_mask(ZERO);
             s.editwincols = 80;
+            s.tabsize = 8;
             s.editwinrows = 24;
         });
         (first, second)
@@ -5679,6 +5613,63 @@ mod tests {
             line = node.borrow().next.clone();
         }
         result
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    fn cursor_and_wanted_column() -> (usize, usize) {
+        with_state(|s| {
+            let buffer = s.openfile.as_ref().unwrap();
+            (buffer.current_x, buffer.placewewant)
+        })
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn indenting_the_cursor_line_moves_the_cursor_along() {
+        let line = install_buffer("abc", 2);
+        with_state_mut(|s| s.tabsize = 8);
+
+        indent_a_line(&line, "\t");
+        assert_eq!(line.borrow().data, "\tabc");
+        assert_eq!(cursor_and_wanted_column(), (3, 10));
+
+        unindent_a_line(&line, 1);
+        assert_eq!(line.borrow().data, "abc");
+        assert_eq!(cursor_and_wanted_column(), (2, 2));
+
+        // A cursor inside the removed indentation ends up at the line's start.
+        let line = install_buffer("    abc", 2);
+        unindent_a_line(&line, 4);
+        assert_eq!(cursor_and_wanted_column(), (0, 0));
+    }
+
+    #[cfg(all(not(feature = "tiny"), feature = "comment"))]
+    #[test]
+    fn commenting_the_cursor_line_moves_the_cursor_along() {
+        let line = install_buffer("abc", 2);
+
+        assert!(comment_line(UndoType::Comment, &line, "//"));
+        assert_eq!(line.borrow().data, "//abc");
+        assert_eq!(cursor_and_wanted_column(), (4, 4));
+
+        assert!(comment_line(UndoType::Uncomment, &line, "//"));
+        assert_eq!(line.borrow().data, "abc");
+        assert_eq!(cursor_and_wanted_column(), (2, 2));
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn deleting_at_the_end_of_a_line_is_remembered_as_a_join() {
+        let (first, _second) = install_two_line_buffer("ab", "cd");
+        with_state_mut(|s| {
+            let buffer = s.openfile.as_mut().unwrap();
+            buffer.current = Some(first);
+            buffer.current_x = 2;
+        });
+
+        add_undo(UndoType::Del, None);
+        let last_action = with_state(|s| s.openfile.as_ref().unwrap().last_action);
+        assert!(last_action == UndoType::Join);
     }
 
     #[test]
@@ -5895,6 +5886,24 @@ mod tests {
         assert_eq!(active_line.borrow().data, "hello");
         assert_eq!(state().buffer_ring.len(), 1);
         assert_eq!(state().openfile.as_ref().unwrap().current_x, 5);
+    }
+
+    #[cfg(all(feature = "justify", not(feature = "tiny")))]
+    #[test]
+    fn justifying_a_selection_does_not_center_the_cursor() {
+        let line = install_buffer("some  words", 11);
+        with_state_mut(|s| {
+            let buffer = s.openfile.as_mut().unwrap();
+            buffer.mark = Some(line.clone());
+            buffer.mark_x = 0;
+            s.focusing = true;
+            s.wrap_at = 72;
+        });
+
+        justify_text(false);
+
+        assert_eq!(line.borrow().data.as_bytes(), b"some words");
+        assert!(!state().focusing);
     }
 
     #[cfg(all(feature = "justify", not(feature = "tiny")))]

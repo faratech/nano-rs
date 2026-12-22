@@ -48,7 +48,7 @@ use std::io::{self, BufWriter, Stdout, Write, stdout};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 #[cfg(not(feature = "utf8"))]
 fn is_doublewidth<T: AsRef<[u8]> + ?Sized>(_s: &T) -> bool {
@@ -263,6 +263,9 @@ fn cleanup_plan(active_state: u8) -> TerminalCleanupPlan {
 /// initialization that failed after changing only part of the terminal state.
 static TERMINAL_STATE: AtomicU8 = AtomicU8::new(0);
 static RESIZE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a pending resize was already passed on as a keycode.
+static RESIZE_ANNOUNCED: AtomicBool = AtomicBool::new(false);
 static INSTALL_PANIC_HOOK: Once = Once::new();
 
 #[cfg(unix)]
@@ -311,6 +314,20 @@ fn remember_pre_raw_termios() {
         slot.store(*byte, Ordering::Relaxed);
     }
     SAVED_TERMIOS_VALID.store(1, Ordering::Release);
+}
+
+/// Make the terminal raw again after something else changed its mode, such as a
+/// shell that regained control because nano got a SIGSTOP.  Crossterm would do
+/// nothing, because it only looks at what it has set itself.
+#[cfg(unix)]
+fn reassert_raw_mode() {
+    unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut settings) == 0 {
+            libc::cfmakeraw(&mut settings);
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -365,6 +382,8 @@ fn forget_pre_raw_console_mode() {
 /* C: (new in Rust port) terminal_init: replaces initscr() + refresh() */
 pub fn terminal_init() -> io::Result<()> {
     if TERMINAL_STATE.load(Ordering::SeqCst) == TERMINAL_READY {
+        #[cfg(unix)]
+        reassert_raw_mode();
         return Ok(());
     }
 
@@ -524,7 +543,8 @@ pub fn signal_safe_terminal_restore() {
         return;
     }
 
-    const RESTORE_DISPLAY: &[u8] = b"\x1B[?2004l\x1B[?25h\x1B[?1049l";
+    const RESTORE_DISPLAY: &[u8] =
+        b"\x1B[?1006l\x1B[?1015l\x1B[?1003l\x1B[?1002l\x1B[?1000l\x1B[?2004l\x1B[?25h\x1B[?1049l";
     unsafe {
         let _ = libc::write(
             libc::STDOUT_FILENO,
@@ -600,6 +620,9 @@ pub fn install_terminal_panic_hook() {
                 emergency_terminal_restore();
             }
             previous_hook(panic_info);
+            if is_ui_thread {
+                crate::nano::save_buffers_after_panic();
+            }
         }));
     });
 }
@@ -744,6 +767,7 @@ pub fn consume_resize_request(input: Option<i32>) -> bool {
     if !resize_was_requested(input, pending) {
         return false;
     }
+    RESIZE_ANNOUNCED.store(false, Ordering::SeqCst);
 
     // `regenerate_screen()` clears the request before rebuilding.  A second
     // SIGWINCH that arrives during the rebuild therefore remains pending for
@@ -752,6 +776,13 @@ pub fn consume_resize_request(input: Option<i32>) -> bool {
     RESIZE_GENERATION.fetch_add(1, Ordering::SeqCst);
 
     true
+}
+
+/// Whether the current view must still be told about a pending resize.
+fn resize_needs_announcing() -> bool {
+    let pending = crate::nano::THE_WINDOW_RESIZED.load(Ordering::SeqCst);
+    let announced = RESIZE_ANNOUNCED.swap(pending, Ordering::SeqCst);
+    pending && !announced
 }
 
 /// Monotonic token used by an outer view to notice a resize consumed by a
@@ -1027,15 +1058,15 @@ pub fn get_code_from_plantation() -> i32 {
                 }
 
                 let first = chunk[0] as i32;
+                // The next command comes after this text, so put it back first.
+                if next_brace.is_some() {
+                    put_back(MORE_PLANTS as i32);
+                }
                 // Queue remaining bytes in reverse
                 for i in (1..chunk.len()).rev() {
                     put_back(chunk[i] as i32);
                 }
                 *pos = end;
-
-                if next_brace.is_some() {
-                    put_back(MORE_PLANTS as i32);
-                }
 
                 return if first == 0 { ERR_CODE } else { first };
             }
@@ -1102,15 +1133,7 @@ pub fn get_input(frame: Option<()>) -> i32 {
 fn wipe_idle_bar() {
     if state().spotlighted || state().flag_isset(ZERO) || screen_rows() == 1 {
         if state().flag_isset(ZERO) && state().lastmessage > MessageType::Vacuum {
-            // C: wredrawln(midwin, editwinrows - 1, 1) -- clear the squeezed
-            // bottom edit row so the repaint below does not smear.
-            let (mid_x, mid_y, rows) = with_state(|s| (s.midwin.x, s.midwin.y, s.editwinrows));
-            let mut stdout = out();
-            let _ = execute!(
-                stdout,
-                MoveTo(mid_x, mid_y + rows.saturating_sub(1) as u16),
-                Clear(ClearType::UntilNewLine)
-            );
+            redraw_bottom_edit_row();
         }
         state_mut().lastmessage = MessageType::Vacuum;
         state_mut().spotlighted = false;
@@ -1182,9 +1205,14 @@ pub fn read_keys_from() {
 
     let first_event = loop {
         crate::nano::process_pending_signal_requests();
+        // After a suspension (or a resize) the terminal needs setting up again
+        // before it can deliver any keys.  Tell the current view just once.
+        if resize_needs_announcing() {
+            break None;
+        }
         match event::poll(Duration::from_millis(100)) {
             Ok(true) => match event::read() {
-                Ok(ev) => break ev,
+                Ok(ev) => break Some(ev),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => crate::nano::die("Too many errors from stdin"),
             },
@@ -1209,6 +1237,7 @@ pub fn read_keys_from() {
     KEY_BUFFER.with(|kb| kb.borrow_mut().clear());
     NEXTCODES_IDX.with(|ni| *ni.borrow_mut() = 0);
     WAITING_CODES.with(|wc| *wc.borrow_mut() = 0);
+    discard_mouse_events();
 
     #[cfg(not(feature = "tiny"))]
     {
@@ -1217,6 +1246,19 @@ pub fn read_keys_from() {
         let macro_len = MACRO_BUFFER.with(|mb| mb.borrow().len());
         tl_set!(MILESTONE, macro_len);
     }
+
+    // Cancel the highlighting of a search match, if there still is one.
+    if currmenu == MMAIN {
+        with_state_mut(|s| {
+            s.refresh_needed |= s.spotlighted;
+            s.spotlighted = false;
+        });
+    }
+
+    let Some(first_event) = first_event else {
+        push_unrecorded_keycode(THE_WINDOW_RESIZED as i32);
+        return;
+    };
 
     // Translate the first event and push codes.
     translate_event(first_event);
@@ -1343,6 +1385,15 @@ fn translate_event(ev: Event) {
     }
 }
 
+/// Push each byte of a character as a separate keycode, so that the bytes
+/// accumulate in the puddle and are injected as one valid sequence.
+fn push_character(c: char) {
+    let mut buf = [0u8; 4];
+    for &byte in c.encode_utf8(&mut buf).as_bytes() {
+        push_keycode(byte as i32);
+    }
+}
+
 /// Map a crossterm KeyEvent into nano's integer key code(s).
 fn translate_key_event(ke: KeyEvent) {
     let ctrl = ke.modifiers.contains(KeyModifiers::CONTROL);
@@ -1351,16 +1402,23 @@ fn translate_key_event(ke: KeyEvent) {
 
     match ke.code {
         KeyCode::Char(c) => {
+            // Windows reports a symbol typed with AltGr as Ctrl+Alt+symbol.
+            #[cfg(windows)]
+            let (ctrl, alt) = if ctrl && alt && !c.is_ascii_alphabetic() && c != ' ' {
+                (false, false)
+            } else {
+                (ctrl, alt)
+            };
             if ctrl {
+                if alt {
+                    push_keycode(ESC);
+                }
                 // Use nano's canonical mapping for letters, digits, space,
                 // slash, brackets, underscore and question mark.
                 if c.is_ascii() {
                     push_keycode(convert_to_control(c as i32));
                 } else {
-                    let mut buf = [0u8; 4];
-                    for &byte in c.encode_utf8(&mut buf).as_bytes() {
-                        push_keycode(byte as i32);
-                    }
+                    push_character(c);
                 }
             } else if alt {
                 // Push ESC + character (standard nano escape-sequence convention)
@@ -1372,19 +1430,9 @@ fn translate_key_event(ke: KeyEvent) {
                     c
                 };
                 push_keycode(ESC);
-                push_keycode(ch as i32);
-            } else if c.is_ascii() {
-                // Plain ASCII character — use the byte value directly.
-                push_keycode(c as i32);
+                push_character(ch);
             } else {
-                // Non-ASCII Unicode character (multi-byte UTF-8).
-                // Push each UTF-8 byte as a separate keycode so they accumulate
-                // in the PUDDLE together and are injected as one valid sequence.
-                let mut buf = [0u8; 4];
-                let s = c.encode_utf8(&mut buf);
-                for &b in s.as_bytes() {
-                    push_keycode(b as i32);
-                }
+                push_character(c);
             }
         }
         KeyCode::Enter => {
@@ -1401,6 +1449,9 @@ fn translate_key_event(ke: KeyEvent) {
             } else {
                 push_keycode('\t' as i32);
             }
+        }
+        KeyCode::BackTab => {
+            push_keycode(SHIFT_TAB as i32);
         }
         KeyCode::Backspace => {
             if alt {
@@ -1543,12 +1594,16 @@ fn translate_key_event(ke: KeyEvent) {
             }
         }
         KeyCode::F(n) => {
+            // As in terminfo: <Shift+F1> is F13, <Ctrl+F1> is F25, and so on.
+            let shifted_by = if n > 12 {
+                0
+            } else {
+                12 * (shift as i32 + 2 * ctrl as i32)
+            };
             if alt {
                 push_keycode(ESC);
-                push_keycode(key_f(n as i32));
-            } else {
-                push_keycode(key_f(n as i32));
             }
+            push_keycode(key_f(n as i32 + shifted_by));
         }
         KeyCode::Esc => {
             push_keycode(ESC);
@@ -1562,27 +1617,38 @@ fn translate_key_event(ke: KeyEvent) {
     }
 }
 
-// Thread-local storage for the last mouse event (replaces C's global MEVENT).
+// The mouse events that belong to the KEY_MOUSE_CODEs in the key buffer, oldest
+// first (the counterpart of ncurses' event queue that getmouse() reads from).
 #[cfg(feature = "mouse")]
 thread_local! {
-    static LAST_MOUSE_EVENT: RefCell<Option<NanoMouseEvent>> = RefCell::new(None);
+    static MOUSE_EVENTS: RefCell<std::collections::VecDeque<NanoMouseEvent>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Forget the mouse events whose keycodes were dropped from the key buffer.
+fn discard_mouse_events() {
+    #[cfg(feature = "mouse")]
+    MOUSE_EVENTS.with(|events| events.borrow_mut().clear());
 }
 
 /// Translate a crossterm mouse event into a nano mouse event code.
 #[cfg(feature = "mouse")]
 fn translate_mouse_event(me: MouseEvent) {
-    let ev = NanoMouseEvent {
-        y: me.row,
-        x: me.column,
-        bstate: match me.kind {
-            MouseEventKind::Down(MouseButton::Left) => BUTTON1_CLICKED,
-            MouseEventKind::Up(MouseButton::Left) => BUTTON1_RELEASED,
-            MouseEventKind::ScrollUp => BUTTON4_PRESSED,
-            MouseEventKind::ScrollDown => BUTTON5_PRESSED,
-            _ => 0,
-        },
+    // Ncurses merges a press and its release into a single click.  So act on the
+    // release only, or every click would be handled twice.
+    let bstate = match me.kind {
+        MouseEventKind::Up(MouseButton::Left) => BUTTON1_RELEASED,
+        MouseEventKind::ScrollUp => BUTTON4_PRESSED,
+        MouseEventKind::ScrollDown => BUTTON5_PRESSED,
+        _ => return,
     };
-    LAST_MOUSE_EVENT.with(|m| *m.borrow_mut() = Some(ev));
+    MOUSE_EVENTS.with(|events| {
+        events.borrow_mut().push_back(NanoMouseEvent {
+            y: me.row,
+            x: me.column,
+            bstate,
+        })
+    });
     push_keycode(KEY_MOUSE_CODE);
 }
 
@@ -2060,8 +2126,11 @@ pub fn assemble_byte_code(keycode: i32) -> i32 {
 
 /* C: int convert_to_control(int kbinput) */
 pub fn convert_to_control(kbinput: i32) -> i32 {
-    let k = kbinput as u8;
-    match k {
+    // Codes above the byte range are function and navigation keys.
+    let Ok(byte) = u8::try_from(kbinput) else {
+        return kbinput;
+    };
+    match byte {
         b'@'..=b'_' => kbinput - '@' as i32,
         b'`'..=b'~' => kbinput - '`' as i32,
         b'3'..=b'7' => kbinput - 24,
@@ -2267,6 +2336,98 @@ pub fn get_verbatim_kbinput(count: &mut usize) -> String {
 // parse_kbinput — the main keystroke FSM
 // ---------------------------------------------------------------------------
 
+/// Whether standard output is a Linux console.
+#[cfg(target_os = "linux")]
+pub fn stdout_is_a_vt() -> bool {
+    const VT_GETSTATE: libc::c_ulong = 0x5603;
+    let mut state = [0 as libc::c_ushort; 3];
+    unsafe { libc::ioctl(libc::STDOUT_FILENO, VT_GETSTATE as _, state.as_mut_ptr()) == 0 }
+}
+
+/// Return which modifiers are being held on a Linux console: Shift (1),
+/// Ctrl (4), and Alt (8).
+#[cfg(target_os = "linux")]
+fn held_console_modifiers() -> Option<u8> {
+    // The subcode for getting the kernel's `shift_state`.
+    let mut modifiers: u8 = 6;
+    let result = unsafe { libc::ioctl(0, libc::TIOCLINUX, &mut modifiers) };
+    (result >= 0).then_some(modifiers)
+}
+
+/// Return the keycode, if any, that the given modifiers turn the given one
+/// into, and whether Shift must be reported as being held.
+#[cfg(target_os = "linux")]
+fn apply_console_modifiers(keycode: i32, modifiers: u8, meta: bool) -> (Option<i32>, bool) {
+    let mut shifted = false;
+
+    #[cfg(not(feature = "tiny"))]
+    {
+        if modifiers & 0x01 != 0 {
+            if keycode == '\t' as i32 {
+                return (Some(SHIFT_TAB as i32), false);
+            }
+            if keycode == KEY_DC && modifiers == 0x01 {
+                return (Some(SHIFT_DELETE as i32), false);
+            }
+            if keycode == KEY_DC && modifiers == 0x05 {
+                return (Some(CONTROL_SHIFT_DELETE as i32), false);
+            }
+            shifted = !meta;
+        }
+        if modifiers == 0x08 {
+            let code = match keycode {
+                KEY_UP => Some(ALT_UP),
+                KEY_DOWN => Some(ALT_DOWN),
+                KEY_HOME => Some(ALT_HOME),
+                KEY_END => Some(ALT_END),
+                KEY_PPAGE => Some(ALT_PAGEUP),
+                KEY_NPAGE => Some(ALT_PAGEDOWN),
+                KEY_DC => Some(ALT_DELETE),
+                KEY_IC => Some(ALT_INSERT),
+                _ => None,
+            };
+            if let Some(code) = code {
+                return (Some(code as i32), shifted);
+            }
+        }
+    }
+
+    if modifiers & 0x04 != 0 {
+        let code = match keycode {
+            KEY_UP => Some(CONTROL_UP),
+            KEY_DOWN => Some(CONTROL_DOWN),
+            KEY_LEFT => Some(CONTROL_LEFT),
+            KEY_RIGHT => Some(CONTROL_RIGHT),
+            KEY_HOME => Some(CONTROL_HOME),
+            KEY_END => Some(CONTROL_END),
+            KEY_DC => Some(CONTROL_DELETE),
+            _ => None,
+        };
+        if let Some(code) = code {
+            return (Some(code as i32), shifted);
+        }
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    if modifiers & 0x09 == 0x09 {
+        let code = match keycode {
+            KEY_UP => Some(KEY_PPAGE),
+            KEY_DOWN => Some(KEY_NPAGE),
+            KEY_LEFT => Some(KEY_HOME),
+            KEY_RIGHT => Some(KEY_END),
+            _ => None,
+        };
+        if code.is_some() {
+            return (code, shifted);
+        }
+    }
+
+    #[cfg(feature = "tiny")]
+    let _ = (meta, &mut shifted);
+
+    (None, shifted)
+}
+
 /* C: int parse_kbinput(WINDOW *frame) */
 pub fn parse_kbinput() -> i32 {
     with_state_mut(|s| {
@@ -2274,10 +2435,9 @@ pub fn parse_kbinput() -> i32 {
         s.shift_held = false;
     });
 
-    let keycode = get_input(Some(()));
+    let mut keycode = get_input(Some(()));
 
     let escapes = tl_get!(ESCAPES);
-    let _digit_count = tl_get!(DIGIT_COUNT);
     let waiting = tl_get!(WAITING_CODES);
 
     if keycode == ESC {
@@ -2321,25 +2481,9 @@ pub fn parse_kbinput() -> i32 {
             if keycode == KEY_BACKSPACE || keycode == '\x08' as i32 || keycode == DEL {
                 return CONTROL_SHIFT_DELETE as i32;
             }
-            #[cfg(feature = "utf8")]
-            {
-                let using_utf8 = state().using_utf8;
-                if keycode >= 0xC0 && keycode <= 0xFF && using_utf8 {
-                    // Skip continuation bytes
-                    while tl_get!(WAITING_CODES) > 0 {
-                        let next = KEY_BUFFER
-                            .with(|kb| NEXTCODES_IDX.with(|ni| kb.borrow()[*ni.borrow()]));
-                        if next >= 0x80 && next <= 0xBF {
-                            get_input(None);
-                        } else {
-                            break;
-                        }
-                    }
-                    return FOREIGN_SEQUENCE as i32;
-                }
-            }
             if keycode < 0x20 && !last_alone {
                 state_mut().meta_key = true;
+                return keycode;
             }
         } else {
             // ASCII printable range
@@ -2360,7 +2504,7 @@ pub fn parse_kbinput() -> i32 {
                 state_mut().meta_key = true;
                 return kc;
             } else {
-                return parse_escape_sequence(keycode);
+                keycode = parse_escape_sequence(keycode);
             }
         }
     } else {
@@ -2408,9 +2552,8 @@ pub fn parse_kbinput() -> i32 {
                 _ => ERR_CODE,
             };
         } else if waiting > 0 && next != ESC && (keycode == '[' as i32 || keycode == 'O' as i32) {
-            let result = parse_escape_sequence(keycode);
+            keycode = parse_escape_sequence(keycode);
             state_mut().meta_key = true;
-            return result;
         } else if keycode >= '0' as i32
             && (keycode <= '2' as i32 || (keycode <= '9' as i32 && tl_get!(DIGIT_COUNT) > 0))
         {
@@ -2433,7 +2576,7 @@ pub fn parse_kbinput() -> i32 {
                 }
             }
             if byte == '\t' as i32 || byte == DEL {
-                return byte;
+                keycode = byte;
             } else {
                 return byte;
             }
@@ -2442,15 +2585,12 @@ pub fn parse_kbinput() -> i32 {
             let last_alone = tl_get!(LAST_ESCAPE_WAS_ALONE);
             if first_alone && !last_alone {
                 let shifted = state().shifted_metas;
-                let kc = if keycode >= 'A' as i32 && keycode <= 'Z' as i32 && !shifted {
-                    keycode | 0x20
-                } else {
-                    keycode
-                };
+                if keycode >= 'A' as i32 && keycode <= 'Z' as i32 && !shifted {
+                    keycode |= 0x20;
+                }
                 state_mut().meta_key = true;
-                return kc;
             } else {
-                return convert_to_control(keycode);
+                keycode = convert_to_control(keycode);
             }
         }
     }
@@ -2669,6 +2809,22 @@ fn apply_custom_keycode(keycode: i32) -> i32 {
         }
     }
 
+    // A Linux console sends the same codes whether or not Shift/Ctrl/Alt are
+    // being held, so ask the kernel.
+    #[cfg(target_os = "linux")]
+    if with_state(|s| s.on_a_vt && !s.mute_modifiers) {
+        if let Some(modifiers) = held_console_modifiers() {
+            let meta = state().meta_key;
+            let (code, shifted) = apply_console_modifiers(keycode, modifiers, meta);
+            if shifted {
+                state_mut().shift_held = true;
+            }
+            if let Some(code) = code {
+                return code;
+            }
+        }
+    }
+
     // Spurious VTE focus codes
     let (mfi, mfo) = with_state(|s| (s.mousefocusin, s.mousefocusout));
     if keycode == mfi || keycode == mfo {
@@ -2684,7 +2840,7 @@ fn apply_custom_keycode(keycode: i32) -> i32 {
                 KEY_DC
             };
         }
-        k if k == KEY_BACKSPACE => {
+        k if k == KEY_BACKSPACE || k == DEL => {
             return if state().flag_isset(REBIND_DELETE) {
                 KEY_DC
             } else {
@@ -2728,10 +2884,8 @@ pub fn get_kbinput(showcursor: bool) -> i32 {
 /* C: int get_mouseinput(int *mouse_y, int *mouse_x) */
 #[cfg(feature = "mouse")]
 pub fn get_mouseinput(mouse_y: &mut i32, mouse_x: &mut i32) -> i32 {
-    let event = LAST_MOUSE_EVENT.with(|m| m.borrow().clone());
-    let event = match event {
-        Some(e) => e,
-        None => return -1,
+    let Some(event) = MOUSE_EVENTS.with(|events| events.borrow_mut().pop_front()) else {
+        return -1;
     };
 
     let (mid_y, mid_rows, mid_x, mid_cols) =
@@ -3114,6 +3268,46 @@ pub fn blank_bottombars() {
     }
 }
 
+/// Draw the bottom row of the edit window again, over any status message that
+/// was shown there because the two windows overlap.
+/* C: wredrawln(midwin, editwinrows - 1, 1); */
+pub fn redraw_bottom_edit_row() {
+    let (edittop, firstcolumn, current, current_x, rows) = with_state(|s| {
+        let f = s.openfile.as_ref();
+        (
+            f.and_then(|f| f.edittop.clone()),
+            f.map(|f| f.firstcolumn).unwrap_or(0),
+            f.and_then(|f| f.current.clone()),
+            f.map(|f| f.current_x).unwrap_or(0),
+            s.editwinrows,
+        )
+    });
+    let Some(mut line) = edittop else { return };
+    if rows < 1 {
+        return;
+    }
+
+    let mut leftedge = firstcolumn;
+    if go_forward_chunks(rows - 1, &mut line, &mut leftedge) == 0 {
+        let is_current = current.is_some_and(|c| LinePtr::ptr_eq(&c, &line));
+        update_line(&line, if is_current { current_x } else { 0 });
+        return;
+    }
+
+    // The buffer ends above the bottom row.
+    let (x, y) = with_state(|s| (s.midwin.x, s.midwin.y));
+    let mut stdout = out();
+    let _ = queue!(
+        stdout,
+        MoveTo(x, y + rows as u16 - 1),
+        Clear(ClearType::UntilNewLine)
+    );
+    #[cfg(not(feature = "tiny"))]
+    if state().sidebar != 0 {
+        draw_scrollbar();
+    }
+}
+
 /* C: void blank_it_when_expired(void) */
 pub fn blank_it_when_expired() {
     let countdown = tl_get!(COUNTDOWN);
@@ -3129,9 +3323,9 @@ pub fn blank_it_when_expired() {
 
     let (currmenu, zero) = with_state(|s| (s.currmenu, s.flag_isset(ZERO)));
     let lines = screen_rows();
+    // When windows overlap, make sure to show the edit window now.
     if currmenu == MMAIN && (zero || lines == 1) {
-        // Redraw last row of edit window
-        let _ = out().flush();
+        redraw_bottom_edit_row();
     }
 }
 
@@ -3324,7 +3518,10 @@ pub fn display_string<T: AsRef<[u8]> + ?Sized>(
             if let Ok((wc, cl)) = mbtowide(ch) {
                 let charwidth = unicode_width::UnicodeWidthChar::width(wc).unwrap_or(1);
                 if zerowidth {
-                    converted.push(wc);
+                    // A Linux console would show them WITH a width.
+                    if !state().on_a_vt {
+                        converted.push(wc);
+                    }
                     pos += cl;
                     continue;
                 }
@@ -3352,9 +3549,11 @@ pub fn display_string<T: AsRef<[u8]> + ?Sized>(
     if cur_col > beyond || (pos < bytes.len() && (isprompt || (isdata && !softwrap))) {
         #[cfg(feature = "utf8")]
         {
+            // `converted` consists of whole characters in every locale, so
+            // don't use step_left(), which can move by single bytes.
             let mut trim_pos = converted.len();
-            while trim_pos > 0 {
-                trim_pos = step_left(&converted, trim_pos);
+            while let Some((start, _)) = converted[..trim_pos].char_indices().next_back() {
+                trim_pos = start;
                 if !is_zerowidth(&converted[trim_pos..]) {
                     break;
                 }
@@ -3378,6 +3577,29 @@ pub fn display_string<T: AsRef<[u8]> + ?Sized>(
     tl_set!(IS_SHORTER, cur_col < beyond);
 
     converted
+}
+
+/// C: actual_x() -- for text that is a String.  Without UTF-8 mode, actual_x()
+/// counts every byte as a column, but display_string() and the prompts hold
+/// high bytes as two-byte characters that take one column each.
+pub fn actual_x_of_str(text: &str, column: usize) -> usize {
+    if crate::chars::using_utf8() {
+        actual_x(text, column)
+    } else {
+        text.char_indices()
+            .nth(column)
+            .map_or(text.len(), |(start, _)| start)
+    }
+}
+
+/// C: wideness() -- for text that is a String (see actual_x_of_str()).
+#[cfg(not(feature = "tiny"))]
+fn wideness_of_str(text: &str, x: usize) -> usize {
+    if crate::chars::using_utf8() {
+        wideness(text, x)
+    } else {
+        text[..x].chars().count()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3475,7 +3697,7 @@ pub fn queue_interface_color<W: Write>(w: &mut W, pair: i32) {
     if reverse {
         let _ = queue!(w, SetAttribute(Attribute::Reverse));
     }
-    let bold = (pair & crate::color::A_BOLD) != 0;
+    let bold = (pair & crate::global::A_BOLD) != 0;
     if bold {
         let _ = queue!(w, SetAttribute(Attribute::Bold));
     }
@@ -3520,7 +3742,7 @@ pub fn set_color(varnish: &ColorType) {
     if varnish.attributes & A_REVERSE != 0 {
         let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
     }
-    let bold = 0x0200_0000i32; // ncurses A_BOLD
+    let bold = crate::global::A_BOLD;
     if varnish.attributes & bold != 0 {
         let _ = queue!(stdout, SetAttribute(Attribute::Bold));
     }
@@ -3766,7 +3988,7 @@ fn print_state_word(state: &str, statelen: usize, cols: usize, x: u16, y: u16) {
             let col = (cols - statelen) as u16;
             let _ = queue!(stdout, MoveTo(x + col, y), Print(state));
         } else {
-            let truncated = &state[..actual_x(state, cols)];
+            let truncated = &state[..actual_x_of_str(state, cols)];
             let _ = queue!(stdout, MoveTo(x, y), Print(truncated));
         }
     }
@@ -3804,14 +4026,7 @@ fn compute_titlebar_strings(
     if !inhelp && path.is_some() {
         prefix = "DIR:".to_string();
         caption = path.unwrap_or("").to_string();
-        #[cfg(feature = "multibuffer")]
-        {
-            upperleft = format!("[{}/{}]", buffer_number(), buffer_count());
-        }
-        #[cfg(not(feature = "multibuffer"))]
-        {
-            upperleft = TITLEBAR_PRODUCT.to_string();
-        }
+        upperleft = String::new();
         state = String::new();
         return (upperleft, prefix, state, caption);
     }
@@ -3871,11 +4086,9 @@ fn compute_titlebar_strings(
         return (upperleft, prefix, state, caption);
     } else {
         // In help viewer
-        upperleft = TITLEBAR_PRODUCT.to_string();
+        upperleft = String::new();
         prefix = String::new();
-        caption = path
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "Help".to_string());
+        caption = path.unwrap_or_default().to_string();
         state = String::new();
     }
 
@@ -3943,9 +4156,9 @@ pub fn minibar() {
     state_mut().as_an_at = false;
 
     let thename = if !filename.is_empty() {
-        display_string(&filename, 0, cols, false, false)
+        filename
     } else {
-        "(nameless)".to_string()
+        crate::tr!("(nameless)").to_string()
     };
 
     let col_pos = xplustabs() + 1;
@@ -3954,38 +4167,48 @@ pub fn minibar() {
     let namewidth = breadth(&thename);
     let padding: usize = if namewidth + 19 > cols { 0 } else { 2 };
 
-    // Display filename (possibly truncated)
+    // Display the name of the current file (dottifying it if it doesn't fit),
+    // plus a star when the file has been modified.
     if cols > 4 {
-        if namewidth > cols - 2 {
-            let shortname = display_string(
-                &thename,
-                namewidth.saturating_sub(cols - 5),
-                cols - 5,
-                false,
-                false,
-            );
-            let _ = queue!(
-                stdout,
-                MoveTo(footwin_x, footwin_y),
-                Print("..."),
-                Print(&shortname)
-            );
+        let (dots, stagename) = if namewidth > cols - 2 {
+            let from_col = namewidth + 5 - cols;
+            let ending = display_string(&thename, from_col, cols - 5, false, false);
+            ("...", ending)
         } else {
-            let _ = queue!(
-                stdout,
-                MoveTo(footwin_x + padding as u16, footwin_y),
-                Print(&thename)
-            );
-        }
-        let _ = queue!(stdout, Print(if modified { " *" } else { "  " }));
+            ("", display_string(&thename, 0, cols - 2, false, false))
+        };
+        let _ = queue!(
+            stdout,
+            MoveTo(footwin_x + padding as u16, footwin_y),
+            Print(dots),
+            Print(&stagename),
+            Print(if modified { " *" } else { "  " })
+        );
     }
 
-    // Display buffer ranking or line count
-    #[cfg(feature = "multibuffer")]
-    {
-        // C: openfile != openfile->next — i.e. more than one buffer is open.
-        let multiple = with_state(|s| !s.buffer_ring.is_empty());
-        if multiple && cols > 35 {
+    // Right after reading or writing a file, display its number of lines;
+    // otherwise, when there are multiple buffers, display an [x/n] counter.
+    let mut tallywidth = 0;
+    if cols > 35 && std::mem::take(&mut state_mut().report_size) {
+        let number_of_lines = with_state(|s| {
+            let of = s.openfile.as_ref()?;
+            let filebot = of.filebot.as_ref()?.borrow();
+            let count = filebot.lineno - isize::from(filebot.data.is_empty());
+            let plural = if count == 1 { "" } else { "s" };
+            Some(if of.fmt == FormatType::DosFile {
+                format!(" ({count} line{plural}, DOS)")
+            } else {
+                format!(" ({count} line{plural})")
+            })
+        })
+        .unwrap_or_default();
+        if namewidth + number_of_lines.len() + 11 < cols {
+            tallywidth = number_of_lines.len();
+            let _ = queue!(stdout, Print(&number_of_lines));
+        }
+    } else {
+        #[cfg(feature = "multibuffer")]
+        if cols > 35 && with_state(|s| !s.buffer_ring.is_empty()) {
             let ranking = format!(" [{}/{}]", buffer_number(), buffer_count());
             if namewidth + placewidth + breadth(&ranking) + 32 < cols {
                 let _ = queue!(stdout, Print(&ranking));
@@ -3993,11 +4216,9 @@ pub fn minibar() {
         }
     }
 
-    // Display cursor position.  C guard: namewidth + tallywidth + placewidth + 32
-    // < COLS (tallywidth is 0 here, as the minibar shows no line-count tally).
-    // Including placewidth is what stops `cols - 27 - placewidth` from underflowing
-    // (and panicking) on a narrow terminal.
-    if constant_show && namewidth + placewidth + 32 < cols {
+    // Display the line/column position of the cursor.  Including placewidth is
+    // what stops `cols - 27 - placewidth` from underflowing on a narrow terminal.
+    if constant_show && namewidth + tallywidth + placewidth + 32 < cols {
         let loc_col = (cols - 27 - placewidth) as u16;
         let _ = queue!(
             stdout,
@@ -4009,7 +4230,7 @@ pub fn minibar() {
     // Display the hex code of the character under the cursor, plus the codes of
     // up to two succeeding zero-width characters (C winio.c:2232-2269).
     let mut had_successor = false;
-    if constant_show && namewidth + 28 < cols {
+    if constant_show && namewidth + tallywidth + 28 < cols {
         let mut hex_str = compute_cursor_hex();
         let (succ, has_succ) = compute_cursor_hex_successors();
         hex_str.push_str(&succ);
@@ -4024,7 +4245,7 @@ pub fn minibar() {
 
     // Display the state flags — but not when a succeeding zero-width code was
     // shown (C gates this on !successor).
-    if stateflags && !had_successor && namewidth + 14 + 2 * padding < cols {
+    if stateflags && !had_successor && namewidth + tallywidth + 14 + 2 * padding < cols {
         let state_col = (cols - 11 - padding) as u16;
         show_states_at_win(&state().footwin.clone(), 0, state_col);
     }
@@ -4162,11 +4383,13 @@ fn compute_cursor_hex_successors() -> (String, bool) {
 
 /* C: void statusline(message_type importance, const char *msg, ...) */
 pub fn statusline(importance: MessageType, msg: &str) {
+    let msg: &str = &crate::utils::without_error_number(msg);
     // Drop all waiting keystrokes upon any kind of "error" (C: importance >= AHEM).
     // This fires only for AHEM/MILD/ALERT, never for ordinary INFO/HUSH updates,
     // so it cannot destroy in-flight UTF-8 continuation bytes.
     if importance >= MessageType::Ahem {
         WAITING_CODES.with(|wc| *wc.borrow_mut() = 0);
+        discard_mouse_events();
         NEXTCODES_IDX.with(|ni| *ni.borrow_mut() = 0);
     }
 
@@ -4190,6 +4413,22 @@ pub fn statusline(importance: MessageType, msg: &str) {
 
     let mut stdout = out();
 
+    // Save the first error message for each buffer (except for the first buffer),
+    // so that this message can be shown later, when the buffer is switched to.
+    #[cfg(all(feature = "multibuffer", not(feature = "tiny")))]
+    if importance == MessageType::Alert {
+        with_state_mut(|s| {
+            if s.we_are_running || s.buffer_ring.is_empty() {
+                return;
+            }
+            if let Some(ref mut of) = s.openfile {
+                if of.fmt == FormatType::Unspecified && of.errormessage.is_none() {
+                    of.errormessage = Some(msg.to_string());
+                }
+            }
+        });
+    }
+
     // If multiple ALERT messages, add trailing dots
     if lastmessage == MessageType::Alert {
         let start_col = STATUSLINE_START_COL.with(|sc| *sc.borrow());
@@ -4201,6 +4440,14 @@ pub fn statusline(importance: MessageType, msg: &str) {
             reset_color();
             let _ = stdout.flush();
             STATUSLINE_START_COL.with(|sc| *sc.borrow_mut() = 0);
+            #[cfg(not(feature = "tiny"))]
+            SHOWN_MESSAGE.with(|shown| {
+                shown
+                    .borrow_mut()
+                    .push((alert_pair, col, "...".to_string()))
+            });
+            napms(100);
+            beep();
         }
         return;
     }
@@ -4257,20 +4504,43 @@ pub fn statusline(importance: MessageType, msg: &str) {
         start_col
     };
     let _ = queue!(stdout, MoveTo(footwin_x + col as u16, footwin_y));
-    if bracketed {
-        let _ = queue!(stdout, Print("[ "));
-    }
+    let message = if bracketed {
+        format!("[ {message} ]")
+    } else {
+        message
+    };
     let _ = queue!(stdout, Print(&message));
-    if bracketed {
-        let _ = queue!(stdout, Print(" ]"));
-    }
 
     reset_color();
     let _ = stdout.flush();
+    #[cfg(not(feature = "tiny"))]
+    SHOWN_MESSAGE.with(|shown| *shown.borrow_mut() = vec![(colorpair, col as u16, message)]);
 
     // Set countdown for auto-blank
     let quick_blank = state().flag_isset(QUICK_BLANK);
     tl_set!(COUNTDOWN, if quick_blank { 1 } else { 20 });
+}
+
+// The pieces of the last status message: color pair, column, and text.
+#[cfg(not(feature = "tiny"))]
+thread_local! {
+    static SHOWN_MESSAGE: RefCell<Vec<(i32, u16, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Paint the last status message again, over the edit window that overlaps it.
+/* C: wredrawln(footwin, 0, 1); */
+#[cfg(not(feature = "tiny"))]
+pub fn redraw_status_message() {
+    let (x, y) = with_state(|s| (s.footwin.x, s.footwin.y));
+    blank_statusbar();
+    let mut stdout = out();
+    SHOWN_MESSAGE.with(|shown| {
+        for (pair, column, text) in shown.borrow().iter() {
+            queue_interface_color(&mut stdout, *pair);
+            let _ = queue!(stdout, MoveTo(x + column, y), Print(text));
+            queue_reset_color(&mut stdout);
+        }
+    });
 }
 
 /* C: void statusbar(const char *msg) */
@@ -4301,7 +4571,7 @@ pub fn post_one_key(keystroke: &str, tag: &str, width: i32) {
     // Key name in KEY_COMBO color (reverse video by default).
     let key_pair = state().interface_color_pair[KEY_COMBO];
     queue_interface_color(&mut stdout, key_pair);
-    let ks_len = actual_x(keystroke, width);
+    let ks_len = actual_x_of_str(keystroke, width);
     let ks_display = &keystroke[..ks_len];
     let _ = queue!(stdout, Print(ks_display));
     queue_reset_color(&mut stdout);
@@ -4317,7 +4587,7 @@ pub fn post_one_key(keystroke: &str, tag: &str, width: i32) {
     // Function name in FUNCTION_TAG color (normal by default).
     let func_pair = state().interface_color_pair[FUNCTION_TAG];
     queue_interface_color(&mut stdout, func_pair);
-    let tag_len = actual_x(tag, remaining - 1);
+    let tag_len = actual_x_of_str(tag, remaining - 1);
     let tag_display = &tag[..tag_len];
     let _ = queue!(stdout, Print(tag_display));
     queue_reset_color(&mut stdout);
@@ -5036,25 +5306,8 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
     {
         let sidebar_val = state().sidebar;
         if sidebar_val != 0 {
-            let bardata = state()
-                .bardata
-                .get(row as usize)
-                .copied()
-                .unwrap_or(b' ' as i32);
-            let bar_char = (bardata & 0xFF) as u8 as char;
-            let bar_reverse = (bardata & A_REVERSE) != 0;
-            if bar_reverse {
-                let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
-            }
-            let _ = queue!(
-                stdout,
-                MoveTo(midwin_x + cols as u16 - 1, abs_y),
-                Print(bar_char)
-            );
-            if bar_reverse {
-                let _ = queue!(stdout, SetAttribute(Attribute::NormalIntensity));
-                reset_color();
-            }
+            let cell = state().bardata.get(row as usize).copied().unwrap_or(0);
+            queue_bar_cell(&mut stdout, midwin_x + cols as u16 - 1, abs_y, cell);
         }
     }
 
@@ -5074,13 +5327,15 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
             && (sequel == 0 || stripe_col as usize <= sequel)
             && stripe_col as usize <= from_col_usize + editwincols
         {
-            let target_column = (stripe_col as usize - from_col_usize).saturating_sub(1);
-            let target_x = actual_x(converted, target_column);
-            let striped_char = if target_x < converted.len() {
-                let cl = char_length(&converted[target_x..]);
-                converted[target_x..target_x + cl].to_string()
-            } else {
-                " ".to_string()
+            let mut target_column = (stripe_col as usize - from_col_usize).saturating_sub(1);
+            let target_x = actual_x_of_str(converted, target_column);
+            let striped_char = match converted[target_x..].chars().next() {
+                Some(character) => {
+                    // The stripe may fall on the second half of a wide character.
+                    target_column = wideness_of_str(converted, target_x);
+                    character
+                }
+                None => ' ',
             };
 
             let guide_pair = state().interface_color_pair[GUIDE_STRIPE];
@@ -5088,7 +5343,7 @@ pub fn draw_row(row: i32, converted: &str, line: &LinePtr, from_col: usize) {
             let _ = queue!(
                 stdout,
                 MoveTo(midwin_x + margin as u16 + target_column as u16, abs_y),
-                Print(&striped_char)
+                Print(striped_char)
             );
             reset_color();
         }
@@ -5136,6 +5391,14 @@ fn apply_syntax_highlighting(
     }
     let Some(syntax) = syntax else { return };
 
+    // If there are multiline regexes, make sure this line has a cache.
+    if syntax.multiscore > 0 {
+        let mut node = line.borrow_mut();
+        if node.multidata.is_empty() {
+            node.multidata = vec![NOTHING; syntax.multiscore as usize];
+        }
+    }
+
     let from_x = tl_get!(FROM_X);
     let till_x = tl_get!(TILL_X);
     const PAINT_LIMIT: usize = 2000;
@@ -5165,7 +5428,9 @@ fn apply_syntax_highlighting(
             if let Some(regex) = &v.start {
                 let node = line.borrow();
                 let line_data: &[u8] = node.data.as_bytes();
-                let mut search_from = from_x;
+                // Begin at the start of the line also when its beginning is
+                // offscreen, else a closing quote would look like an opening one.
+                let mut search_from = 0;
 
                 while search_from < PAINT_LIMIT && search_from < till_x {
                     // find_at gives REG_NOTBOL semantics: ^ only matches
@@ -5197,10 +5462,10 @@ fn apply_syntax_highlighting(
                         0
                     };
 
-                    let thetext_x = actual_x(converted, start_col);
+                    let thetext_x = actual_x_of_str(converted, start_col);
                     let end_col = wideness(line_data, match_eo).saturating_sub(from_col);
                     let paintlen =
-                        actual_x(&converted[thetext_x..], end_col.saturating_sub(start_col));
+                        actual_x_of_str(&converted[thetext_x..], end_col.saturating_sub(start_col));
 
                     paint(v, start_col, &converted[thetext_x..thetext_x + paintlen]);
 
@@ -5259,7 +5524,7 @@ fn apply_syntax_highlighting(
                     Some(em) => {
                         // Only if it is visible, paint the part to be coloured.
                         if em.end() > from_x {
-                            let paintlen = actual_x(
+                            let paintlen = actual_x_of_str(
                                 converted,
                                 wideness(line_data, em.end()).saturating_sub(from_col),
                             );
@@ -5283,7 +5548,7 @@ fn apply_syntax_highlighting(
                 } else {
                     0
                 };
-                let thetext_x = actual_x(converted, start_col);
+                let thetext_x = actual_x_of_str(converted, start_col);
 
                 match end_re.find_at(line_data, start_eo) {
                     Some(em) => {
@@ -5291,7 +5556,7 @@ fn apply_syntax_highlighting(
                         // Only paint the match when it is visible on screen
                         // and more than zero characters long.
                         if end_eo > from_x && end_eo > start_so {
-                            let paintlen = actual_x(
+                            let paintlen = actual_x_of_str(
                                 &converted[thetext_x..],
                                 wideness(line_data, end_eo)
                                     .saturating_sub(from_col)
@@ -5395,11 +5660,11 @@ fn apply_mark_highlighting(
         let start_col = wideness(line_data, effective_top_x).saturating_sub(from_col);
         let start_col = start_col as i32;
         let start_col = start_col.max(0) as usize;
-        let thetext_x = actual_x(converted, start_col);
+        let thetext_x = actual_x_of_str(converted, start_col);
 
         let paintlen: Option<usize> = if effective_bot_x < till_x {
             let end_col = wideness(line_data, effective_bot_x).saturating_sub(from_col);
-            Some(actual_x(
+            Some(actual_x_of_str(
                 &converted[thetext_x..],
                 end_col.saturating_sub(start_col),
             ))
@@ -5479,20 +5744,19 @@ pub fn update_line(line: &LinePtr, index: usize) -> i32 {
     };
     draw_row(row, &converted, line, from_col);
 
-    let (midwin_x, midwin_y, margin, _sidebar, _hilite) = with_state(|s| {
+    let (midwin_x, midwin_y, margin, arrow_pair) = with_state(|s| {
         (
             s.midwin.x,
             s.midwin.y,
             s.margin,
-            s.sidebar,
-            s.hilite_attribute,
+            s.interface_color_pair[SIDE_ARROW],
         )
     });
     let mut stdout = out();
 
     // Left-scroll indicator
     if from_col > 0 && !converted.is_empty() {
-        let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
+        apply_interface_color(arrow_pair);
         let _ = queue!(
             stdout,
             MoveTo(midwin_x + margin as u16, midwin_y + row as u16),
@@ -5505,7 +5769,7 @@ pub fn update_line(line: &LinePtr, index: usize) -> i32 {
     let has_more = tl_get!(HAS_MORE);
     if has_more {
         let (cols, sidebar) = with_state(|s| (s.midwin.cols, s.sidebar));
-        let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
+        apply_interface_color(arrow_pair);
         let _ = queue!(
             stdout,
             MoveTo(midwin_x + cols - 1 - sidebar as u16, midwin_y + row as u16),
@@ -5608,12 +5872,10 @@ pub fn update_softwrapped_line(line: &LinePtr) -> i32 {
 
 /* C: bool line_needs_update(const size_t old_column, const size_t new_column) */
 pub fn line_needs_update(old_column: usize, new_column: usize) -> bool {
-    #[cfg(not(feature = "tiny"))]
-    if with_state(|s| s.openfile.as_ref().and_then(|f| f.mark.as_ref()).is_some()) {
-        return true;
-    }
-
     if get_page_start(old_column) == get_page_start(new_column) {
+        #[cfg(not(feature = "tiny"))]
+        return with_state(|s| s.openfile.as_ref().is_some_and(|f| f.mark.is_some()));
+        #[cfg(feature = "tiny")]
         return false;
     }
 
@@ -5631,6 +5893,15 @@ pub fn line_needs_update(old_column: usize, new_column: usize) -> bool {
 // ---------------------------------------------------------------------------
 // draw_scrollbar (not NANO_TINY)
 // ---------------------------------------------------------------------------
+
+/// Paint one cell of the scrollbar: a space in the given color and attributes.
+#[cfg(not(feature = "tiny"))]
+fn queue_bar_cell<T: Write>(output: &mut T, column: u16, row: u16, cell: i32) {
+    let _ = queue!(output, MoveTo(column, row));
+    queue_interface_color(output, cell);
+    let _ = queue!(output, Print(' '));
+    queue_reset_color(output);
+}
 
 /* C: void draw_scrollbar(void) — #ifndef NANO_TINY */
 #[cfg(not(feature = "tiny"))]
@@ -5710,23 +5981,14 @@ pub fn draw_scrollbar() {
     for row in 0..editwinrows {
         let row_l = row as isize;
         let in_bar = row_l >= lowest && row_l <= highest;
-        let cell = b' ' as i32 | bar_pair | (if !in_bar { 0 } else { A_REVERSE });
+        let cell = bar_pair | (if !in_bar { 0 } else { A_REVERSE });
         bardata.push(cell);
-
-        let bar_char = if in_bar {
-            let _ = queue!(stdout, SetAttribute(Attribute::Reverse));
-            '█'
-        } else {
-            ' '
-        };
-        let _ = queue!(
-            stdout,
-            MoveTo(midwin_x + cols - 1, midwin_y + row as u16),
-            Print(bar_char),
+        queue_bar_cell(
+            &mut stdout,
+            midwin_x + cols - 1,
+            midwin_y + row as u16,
+            cell,
         );
-        if in_bar {
-            reset_color();
-        }
     }
 
     state_mut().bardata = bardata;
@@ -5735,6 +5997,33 @@ pub fn draw_scrollbar() {
 // ---------------------------------------------------------------------------
 // edit_scroll
 // ---------------------------------------------------------------------------
+
+/// Scroll only the rows of the edit window, one row up or down.  Return false
+/// when the terminal can't do that.
+/* C: scrollok(midwin, TRUE);  wscrl(midwin, ±1);  scrollok(midwin, FALSE); */
+fn scroll_edit_rows(direction: bool) -> bool {
+    #[cfg(windows)]
+    if !crossterm::ansi_support::supports_ansi() {
+        return false;
+    }
+    let (top, rows) = with_state(|s| (s.midwin.y, s.editwinrows));
+    if rows < 1 {
+        return false;
+    }
+    let bottom = top + rows as u16 - 1;
+    let mut stdout = out();
+    // Confine the scrolling to the edit window, else all bars move along.
+    let _ = write!(stdout, "\x1B[{};{}r", top + 1, bottom + 1);
+    // A line feed on the bottom row and a reverse index on the top row are
+    // understood also by terminals (like the Linux console) that lack SU and SD.
+    let _ = if direction == BACKWARD {
+        write!(stdout, "\x1B[{};1H\x1BM", top + 1)
+    } else {
+        write!(stdout, "\x1B[{};1H\n", bottom + 1)
+    };
+    let _ = write!(stdout, "\x1B[r");
+    true
+}
 
 /* C: void edit_scroll(bool direction) */
 pub fn edit_scroll(direction: bool) {
@@ -5765,15 +6054,8 @@ pub fn edit_scroll(direction: bool) {
     });
 
     // Actually scroll the text of the edit window one row up or down.
-    let (midwin_y, editwinrows) = with_state(|s| (s.midwin.y, s.editwinrows));
-    {
-        let mut stdout = out();
-        if direction == BACKWARD {
-            let _ = queue!(stdout, MoveTo(0, midwin_y), ScrollDown(1));
-        } else {
-            let _ = queue!(stdout, MoveTo(0, midwin_y), ScrollUp(1));
-        }
-    }
+    let editwinrows = state().editwinrows;
+    let scrolled = scroll_edit_rows(direction);
 
     // If we're not on the first "page" (when not softwrapping), or the mark
     // is on, the row next to the scrolled region needs to be redrawn too.
@@ -5788,7 +6070,9 @@ pub fn edit_scroll(direction: bool) {
     let mut draw_line = line;
     let mut draw_leftedge = leftedge;
 
-    if direction == FORWARD {
+    if !scrolled {
+        nrows = editwinrows;
+    } else if direction == FORWARD {
         go_forward_chunks(editwinrows - nrows, &mut draw_line, &mut draw_leftedge);
     }
 
@@ -6271,7 +6555,7 @@ pub fn spotlight(from_col: usize, to_col: usize) {
 
     let right_edge = get_page_start(from_col) + editwincols;
     let overshoots = to_col > right_edge;
-    let to_col_eff = if overshoots { right_edge } else { to_col };
+    let mut to_col_eff = if overshoots { right_edge } else { to_col };
 
     let current_data = with_state(|s| {
         s.openfile
@@ -6281,7 +6565,9 @@ pub fn spotlight(from_col: usize, to_col: usize) {
             .unwrap_or_default()
     });
 
+    // If the target text is of zero length, highlight a space instead.
     let word = if to_col_eff == from_col {
+        to_col_eff += 1;
         " ".to_string()
     } else {
         display_string(
@@ -6301,7 +6587,7 @@ pub fn spotlight(from_col: usize, to_col: usize) {
     apply_interface_color(spot_pair);
 
     let mut stdout = out();
-    let _ = queue!(stdout, Print(&word[..actual_x(&word, to_col_eff)]));
+    let _ = queue!(stdout, Print(&word[..actual_x_of_str(&word, to_col_eff)]));
 
     if overshoots {
         let cols = state().midwin.cols;
@@ -6360,7 +6646,7 @@ pub fn spotlight_softwrapped(from_col: usize, to_col: usize) {
 
         apply_interface_color(spot_pair);
         let mut stdout = out();
-        let _ = queue!(stdout, Print(&word[..actual_x(&word, break_col)]));
+        let _ = queue!(stdout, Print(&word[..actual_x_of_str(&word, break_col)]));
         reset_color();
 
         if end_of_line {
@@ -6506,9 +6792,7 @@ pub fn do_credits() {
 
         std::thread::sleep(std::time::Duration::from_millis(600));
 
-        // Scroll up
-        let (midwin_y, _midwin_x) = with_state(|s| (s.midwin.y, s.midwin.x));
-        let _ = queue!(out(), MoveTo(0, midwin_y), ScrollUp(1));
+        scroll_edit_rows(FORWARD);
         let _ = out().flush();
 
         if event::poll(std::time::Duration::ZERO).unwrap_or(false) {
@@ -6516,7 +6800,7 @@ pub fn do_credits() {
         }
 
         std::thread::sleep(std::time::Duration::from_millis(600));
-        let _ = queue!(out(), MoveTo(0, midwin_y), ScrollUp(1));
+        scroll_edit_rows(FORWARD);
         let _ = out().flush();
     }
 
@@ -6635,7 +6919,7 @@ pub fn footwin_mvwaddstr(row: i32, col: i32, s: &str) {
 /// Move to (row, col) in footwin and print at most n bytes of a string.
 pub fn footwin_mvwaddnstr(row: i32, col: i32, s: &str, n: usize) {
     let (fx, fy) = with_state(|s| (s.footwin.x, s.footwin.y));
-    let truncated = &s[..actual_x(s, n).min(s.len())];
+    let truncated = &s[..actual_x_of_str(s, n).min(s.len())];
     let _ = queue!(
         out(),
         MoveTo(fx + col as u16, fy + row as u16),
@@ -6694,6 +6978,46 @@ pub fn get_footwin() -> NanoWindow {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn console_modifiers_change_the_keycode() {
+        let (shift, ctrl, alt) = (1, 4, 8);
+
+        assert_eq!(
+            apply_console_modifiers(KEY_LEFT, ctrl, false),
+            (Some(CONTROL_LEFT as i32), false)
+        );
+        assert_eq!(apply_console_modifiers(KEY_UP, 0, false), (None, false));
+
+        #[cfg(not(feature = "tiny"))]
+        {
+            assert_eq!(
+                apply_console_modifiers('\t' as i32, shift, false),
+                (Some(SHIFT_TAB as i32), false)
+            );
+            assert_eq!(apply_console_modifiers(KEY_UP, shift, false), (None, true));
+            assert_eq!(
+                apply_console_modifiers(KEY_RIGHT, shift | ctrl, false),
+                (Some(CONTROL_RIGHT as i32), true)
+            );
+            assert_eq!(
+                apply_console_modifiers(KEY_DC, alt, false),
+                (Some(ALT_DELETE as i32), false)
+            );
+            assert_eq!(
+                apply_console_modifiers(KEY_UP, shift | alt, false),
+                (Some(KEY_PPAGE), true)
+            );
+            // A letter with Meta is not a shifted movement.
+            assert_eq!(
+                apply_console_modifiers('a' as i32, shift, true),
+                (None, false)
+            );
+        }
+        #[cfg(feature = "tiny")]
+        let _ = (shift, alt);
+    }
+
     #[test]
     fn recoverable_worker_panic_does_not_own_terminal_cleanup() {
         assert!(panic_should_restore_terminal(true));
@@ -6711,6 +7035,16 @@ mod tests {
         IS_TERMINAL_UI_THREAD.with(|is_ui_thread| is_ui_thread.set(previous));
 
         assert!(!worker_owns_terminal);
+    }
+
+    #[test]
+    fn offsets_in_a_string_are_char_boundaries_without_utf8_mode() {
+        let was_using_utf8 = crate::chars::using_utf8();
+        crate::chars::remember_utf8(false);
+        assert_eq!(actual_x_of_str("aéb", 1), 1);
+        assert_eq!(actual_x_of_str("aéb", 2), 3);
+        assert_eq!(actual_x_of_str("aéb", 9), 4);
+        crate::chars::remember_utf8(was_using_utf8);
     }
 
     #[test]
@@ -7056,6 +7390,58 @@ mod tests {
         assert!(state().shift_held);
     }
 
+    fn type_key(code: KeyCode, modifiers: KeyModifiers) {
+        translate_key_event(KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn control_with_alt_is_not_taken_for_plain_control() {
+        reset_input_buffer();
+        type_key(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(parse_kbinput(), ERR_CODE);
+        assert_eq!(parse_kbinput(), 0x0B);
+        assert!(state().meta_key);
+    }
+
+    #[test]
+    fn alt_with_an_accented_letter_delivers_its_bytes() {
+        reset_input_buffer();
+        type_key(KeyCode::Char('é'), KeyModifiers::ALT);
+        assert_eq!(parse_kbinput(), ERR_CODE);
+        assert_eq!(parse_kbinput(), 0xC3);
+        assert_eq!(parse_kbinput(), 0xA9);
+    }
+
+    #[test]
+    fn control_conversion_leaves_navigation_keys_alone() {
+        for key in [KEY_UP, KEY_DOWN, KEY_NPAGE, KEY_END, KEY_DC] {
+            assert_eq!(convert_to_control(key), key);
+        }
+        assert_eq!(convert_to_control('k' as i32), 0x0B);
+    }
+
+    #[test]
+    fn a_synthesized_del_code_acts_as_backspace() {
+        reset_input_buffer();
+        push_keycode(DEL);
+        assert_eq!(parse_kbinput(), KEY_BACKSPACE);
+    }
+
+    #[cfg(feature = "nanorc")]
+    #[test]
+    fn planted_text_comes_before_the_command_that_follows_it() {
+        reset_input_buffer();
+        implant("ab{enter}c");
+        assert_eq!(get_input(None), 'a' as i32);
+        assert_eq!(get_input(None), 'b' as i32);
+        assert_eq!(get_input(None), PLANTED_A_COMMAND as i32);
+        assert_eq!(get_input(None), 'c' as i32);
+        assert_eq!(get_input(None), ERR_CODE);
+    }
+
     #[test]
     fn ctrl_digits_and_punctuation_use_canonical_mapping() {
         for (character, expected) in [
@@ -7274,7 +7660,7 @@ mod tests {
     #[test]
     fn large_macro_replay_prepends_once_and_preserves_order() {
         reset_input_buffer();
-        const MACRO_LEN: i32 = 100_000;
+        const MACRO_LEN: i32 = if cfg!(miri) { 1_000 } else { 100_000 };
         const CODE_BASE: i32 = 10_000;
         MACRO_BUFFER
             .with(|buffer| *buffer.borrow_mut() = (CODE_BASE..CODE_BASE + MACRO_LEN).collect());

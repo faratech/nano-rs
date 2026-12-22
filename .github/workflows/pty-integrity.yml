@@ -31,9 +31,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: "1.100.0"
+          toolchain: "1.100.1"
 
       - name: Cache Cargo dependencies and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -52,9 +52,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends build-essential ncurses-dev
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/nano.tar.xz" \
-            https://ftp.gnu.org/gnu/nano/nano-7.2.tar.xz
+            https://ftp.gnu.org/gnu/nano/nano-9.4.tar.xz
           tar -xJ -C "$RUNNER_TEMP" -f "$RUNNER_TEMP/nano.tar.xz"
-          cd "$RUNNER_TEMP/nano-7.2"
+          cd "$RUNNER_TEMP/nano-9.4"
           ./configure --prefix="$RUNNER_TEMP/nano-ref" --disable-nls >/dev/null
           make -j2 >/dev/null
           make install >/dev/null
@@ -76,9 +76,17 @@ jobs:
             --seed "$seed" \
             --artifact-dir artifacts/pty-integrity
 
+      - name: Run keystroke scenarios against the reference
+        env:
+          NANO_NO_UPDATE_CHECK: "1"
+        run: |
+          python3 scripts/pty_scenarios.py \
+            --candidate ./target/release/nano \
+            --reference "$RUNNER_TEMP/nano-ref/bin/nano"
+
       - name: Upload PTY failure artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pty-integrity-broad-${{ github.run_id }}
           path: artifacts/pty-integrity

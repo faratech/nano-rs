@@ -52,6 +52,11 @@ fn cache_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
     let dir = base.join("nano-rs");
+    // With `sudo`, $HOME may still be that of the invoking user.  Stay out of
+    // it: files owned by root would shut the user out of their own cache.
+    if !is_owned_by(&dir, unsafe { libc::geteuid() }) {
+        return None;
+    }
     let _ = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -59,6 +64,16 @@ fn cache_dir() -> Option<PathBuf> {
     // Tighten perms in case the directory pre-existed with looser modes.
     let _ = fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     Some(dir)
+}
+
+/// Whether the given directory, or else the closest one above it that exists,
+/// belongs to the given user.
+#[cfg(unix)]
+fn is_owned_by(dir: &Path, uid: libc::uid_t) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.ancestors()
+        .find_map(|ancestor| fs::metadata(ancestor).ok())
+        .is_some_and(|metadata| metadata.uid() == uid)
 }
 
 #[cfg(windows)]
@@ -393,20 +408,26 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
 
 /// Every location an update may be written to: (1) the running executable
 /// itself, when its directory is writable, and (2) the managed install path,
-/// unless it names the same file as (1).  Background downloads happen only
-/// when at least one location applies -- otherwise the update could never be
-/// installed and would re-notify forever.
+/// when something was installed there and it is not the same file as (1).
+/// Background downloads happen only when at least one location applies --
+/// otherwise the update could never be installed and would re-notify forever.
 fn apply_targets() -> Vec<PathBuf> {
+    applicable_targets(std::env::current_exe().ok(), get_install_path().ok())
+}
+
+fn applicable_targets(executable: Option<PathBuf>, managed: Option<PathBuf>) -> Vec<PathBuf> {
     let mut targets = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if dir_writable(exe.parent()) {
-            targets.push(exe);
-        }
+    if let Some(executable) = executable
+        && dir_writable(executable.parent())
+    {
+        targets.push(executable);
     }
-    if let Ok(install_path) = get_install_path() {
-        if !targets.iter().any(|t| paths_equivalent(t, &install_path)) {
-            targets.push(install_path);
-        }
+    // Only --install and --update may create the managed copy.
+    if let Some(managed) = managed
+        && (managed.exists() || backup_target_path(&managed).exists())
+        && !targets.iter().any(|t| paths_equivalent(t, &managed))
+    {
+        targets.push(managed);
     }
     targets
 }
@@ -445,7 +466,11 @@ fn write_bytes_atomic(path: &Path, body: &[u8]) -> Result<(), Box<dyn std::error
     sync_parent(path)
 }
 
-fn copy_file_atomic(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Copy `source` into a temporary file next to `target`, ready to take its place.
+fn stage_copy(
+    source: &Path,
+    target: &Path,
+) -> Result<tempfile::NamedTempFile, Box<dyn std::error::Error>> {
     let parent = target
         .parent()
         .ok_or("target path has no parent directory")?;
@@ -455,7 +480,12 @@ fn copy_file_atomic(source: &Path, target: &Path) -> Result<(), Box<dyn std::err
     std::io::copy(&mut source_file, temp.as_file_mut())?;
     set_executable(temp.as_file())?;
     temp.as_file().sync_all()?;
-    temp.persist(target).map_err(|e| e.error)?;
+    Ok(temp)
+}
+
+fn copy_file_atomic(source: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let staged = stage_copy(source, target)?;
+    staged.persist(target).map_err(|e| e.error)?;
     sync_parent(target)
 }
 
@@ -470,45 +500,52 @@ fn backup_target_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// Best-effort: move an existing target aside so the replacement both frees
-/// the path and keeps the previous binary for manual rollback.  A failure is
-/// warned about and never aborts the caller (a locked `.old` on Windows must
-/// not wedge an update).
-fn move_aside_existing(target: &Path) -> bool {
+/// Best-effort: keep the bytes of an existing target as `.old`, for manual
+/// rollback.  A failure is warned about and never aborts the caller (a locked
+/// `.old` on Windows must not wedge an update).
+fn keep_previous(target: &Path) {
     if !target.exists() {
-        return false;
+        return;
     }
-    match fs::rename(target, backup_target_path(target)) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!(
-                "nano: could not save previous binary as {}: {error}",
-                backup_target_path(target).display()
-            );
-            false
-        }
+    let backup = backup_target_path(target);
+
+    // Windows cannot replace a running executable, but it can rename one.
+    #[cfg(windows)]
+    let result: Result<(), Box<dyn std::error::Error>> =
+        fs::rename(target, &backup).map_err(Into::into);
+    // Elsewhere leave the target in place, so that there always is one.
+    #[cfg(not(windows))]
+    let result = {
+        let _ = fs::remove_file(&backup);
+        fs::hard_link(target, &backup).or_else(|_| copy_file_atomic(target, &backup))
+    };
+
+    if let Err(error) = result {
+        eprintln!(
+            "nano: could not save previous binary as {}: {error}",
+            backup.display()
+        );
     }
 }
 
 /// Replace `target` with `source`, keeping the previous bytes in
-/// `<target>.old` for rollback.  If the replacement fails after a successful
-/// backup, the backup is moved back so the target is never left missing.
+/// `<target>.old` for rollback.  The target is touched only when the new file
+/// is complete, and is never left missing when the replacement fails.
 pub(crate) fn replace_file_with_backup(
     source: &Path,
     target: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let backed_up = move_aside_existing(target);
-    if let Err(error) = copy_file_atomic(source, target) {
-        if backed_up {
-            let _ = fs::rename(backup_target_path(target), target);
-        }
-        return Err(error);
+    let staged = stage_copy(source, target)?;
+    keep_previous(target);
+    if let Err(error) = staged.persist(target) {
+        restore_backup_if_missing(target);
+        return Err(error.error.into());
     }
-    Ok(())
+    sync_parent(target)
 }
 
-/// Crash-window insurance: if the target vanished (crash between the
-/// move-aside and the copy) but its `.old` backup exists, put it back.
+/// If the target vanished (after a crash halfway a replacement) but its `.old`
+/// backup exists, put it back.
 fn restore_backup_if_missing(target: &Path) {
     if !target.exists() && backup_target_path(target).exists() {
         let _ = fs::rename(backup_target_path(target), target);
@@ -619,7 +656,7 @@ fn command_output_with_timeout(
 /// Parse nano-rs's own release version from its `--version` output.
 ///
 /// The output has two version lines:
-///   ` GNU nano, version 9.0.0`            (the upstream nano this port mirrors)
+///   ` GNU nano, version 9.4`              (the upstream nano this port mirrors)
 ///   ` nano-rs 0.0.1 (Rust port) — <url>`  (the nano-rs release version)
 /// The self-updater tracks the nano-rs version (it matches the release tags),
 /// so we extract the token following "nano-rs". Returns None if not present.
@@ -1282,30 +1319,31 @@ pub fn check_and_download_update() -> UpdateStatus {
 
     let current_version = env!("CARGO_PKG_VERSION");
 
-    // The throttle stamps are written here — after the network round-trip —
-    // so an offline launch never arms the 24-hour backoff (issue: being on a
-    // train used to silence update checks for a full day).
+    // The throttle is armed only by an answer that the next launch would get
+    // again.  Being offline must not silence the check for a day, and neither
+    // must a download that broke off.
+    let arm_throttle = |version: &str| {
+        stamp(last_attempt_path(), version);
+        stamp(cache_dir().map(|d| d.join("last-check-success")), version);
+    };
+
     let (latest_version, download_url, checksums_url) = match get_latest_release() {
-        Ok(v) => {
-            stamp(last_attempt_path(), &v.0);
-            stamp(cache_dir().map(|d| d.join("last-check-success")), &v.0);
-            v
-        }
-        Err(FetchError::Rejected(reason)) => {
-            // Definitive answer (rate limit, missing asset): wait a cycle.
+        Ok(release) => release,
+        Err(FetchError::Rejected(_)) => {
             stamp(last_attempt_path(), "");
-            eprintln!("nano: update check skipped ({reason})");
             return UpdateStatus::None;
         }
         Err(FetchError::Transport(_)) => return UpdateStatus::None,
     };
 
     if !is_newer_version(&latest_version, current_version) {
+        arm_throttle(&latest_version);
         return UpdateStatus::None;
     }
 
     match download_verified_release(&download_url, &checksums_url) {
         Ok((body, expected_sha256)) => {
+            arm_throttle(&latest_version);
             if store_pending_update(&body, &latest_version, &expected_sha256).is_ok() {
                 UpdateStatus::Downloaded {
                     version: latest_version,
@@ -1315,8 +1353,21 @@ pub fn check_and_download_update() -> UpdateStatus {
                 UpdateStatus::None
             }
         }
-        _ => UpdateStatus::None,
+        Err(error) => {
+            if !is_transport_failure(error.as_ref()) {
+                stamp(last_attempt_path(), "");
+            }
+            UpdateStatus::None
+        }
     }
+}
+
+/// Whether the download failed on the way, and may succeed the next time.
+fn is_transport_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<FetchError>(),
+        Some(FetchError::Transport(_))
+    )
 }
 
 /// Format the user-facing result of an explicit update check.
@@ -1467,7 +1518,7 @@ mod tests {
     fn installed_version_probe_keys_on_nano_rs_token() {
         // The titlebar may brand itself however it likes, but --version's
         // second line is the updater's contract: "nano-rs X.Y.Z".
-        let real = " GNU nano, version 9.0.0\n nano-rs 0.0.15 (Rust port) \u{2014} https://github.com/faratech/nano-rs\n";
+        let real = " GNU nano, version 9.4\n nano-rs 0.0.15 (Rust port) \u{2014} https://github.com/faratech/nano-rs\n";
         assert_eq!(
             super::parse_installed_version(real),
             Some("0.0.15".to_string())
@@ -1608,6 +1659,83 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"old executable");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_target_exists_all_the_time_while_it_is_replaced() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nano");
+        let source = dir.path().join("source");
+        std::fs::write(&target, b"old executable").unwrap();
+        std::fs::write(&source, vec![7; 1 << 20]).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if !target.exists() {
+                        return false;
+                    }
+                }
+                true
+            });
+            for _ in 0..20 {
+                super::replace_file_with_backup(&source, &target).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            assert!(
+                watcher.join().unwrap(),
+                "there was no executable for a while"
+            );
+        });
+    }
+
+    #[test]
+    fn an_update_goes_only_to_places_that_have_a_nano() {
+        use super::applicable_targets;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("build").join("nano");
+        let managed = dir.path().join("bin").join("nano");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        std::fs::create_dir(managed.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"running").unwrap();
+        let targets = || applicable_targets(Some(executable.clone()), Some(managed.clone()));
+
+        assert_eq!(targets(), [executable.clone()]);
+        std::fs::write(managed.with_file_name("nano.old"), b"left by a crash").unwrap();
+        assert_eq!(targets(), [executable.clone(), managed.clone()]);
+        std::fs::write(&managed, b"installed").unwrap();
+        assert_eq!(targets(), [executable.clone(), managed.clone()]);
+        assert_eq!(
+            applicable_targets(Some(managed.clone()), Some(managed.clone())),
+            [managed.clone()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_of_another_user_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(".cache").join("nano-rs");
+        let me = unsafe { libc::geteuid() };
+
+        assert!(super::is_owned_by(&cache, me));
+        assert!(!super::is_owned_by(&cache, me + 1));
+    }
+
+    #[test]
+    fn only_a_broken_connection_makes_the_next_launch_check_again() {
+        use super::{FetchError, is_transport_failure};
+        let transport: Box<dyn std::error::Error> = FetchError::Transport("timeout".into()).into();
+        let refused: Box<dyn std::error::Error> = FetchError::Rejected("404".into()).into();
+
+        assert!(is_transport_failure(transport.as_ref()));
+        assert!(!is_transport_failure(refused.as_ref()));
+        let mismatch: Box<dyn std::error::Error> = "wrong checksum".into();
+        assert!(!is_transport_failure(mismatch.as_ref()));
+    }
+
     #[test]
     fn replace_with_backup_overwrites_stale_old() {
         let dir = tempfile::tempdir().unwrap();
@@ -1638,7 +1766,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_copy_restores_backup() {
+    fn failed_copy_leaves_the_target_alone() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("nano");
         // A directory as the "source" makes every read fail (EISDIR) no
@@ -1648,8 +1776,7 @@ mod tests {
         std::fs::write(&target, b"precious").unwrap();
 
         assert!(super::replace_file_with_backup(&source, &target).is_err());
-        // Restore semantics: the target is never left missing -- the `.old`
-        // backup is moved back onto it, so no `.old` remains afterwards.
+        // A copy that cannot be completed must not replace the rollback file.
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
         assert!(!dir.path().join("nano.old").exists());
     }

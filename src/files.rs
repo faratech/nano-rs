@@ -13,8 +13,10 @@ use crate::global::{state, state_mut, with_state, with_state_mut};
 use crate::{ISSET, SET, TOGGLE, UNSET};
 #[cfg(feature = "operatingdir")]
 use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, Read, Write};
 #[cfg(not(feature = "tiny"))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -147,23 +149,58 @@ fn open_path_with(path: &Path, options: PathOpenOptions) -> io::Result<File> {
         ));
     }
 
-    let mut ambient_options = OpenOptions::new();
-    ambient_options
+    #[cfg(unix)]
+    return open_interruptibly(path, &options);
+    #[cfg(not(unix))]
+    OpenOptions::new()
         .read(options.read)
         .write(options.write)
         .append(options.append)
         .truncate(options.truncate)
         .create(options.create)
-        .create_new(options.create_new);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        ambient_options.mode(options.mode);
-        if options.nofollow {
-            ambient_options.custom_flags(libc::O_NOFOLLOW);
+        .create_new(options.create_new)
+        .open(path)
+}
+
+/// Open a file without std, which restarts an open() that a signal interrupts:
+/// then ^C would not get nano out of waiting for the other end of a FIFO.
+#[cfg(unix)]
+fn open_interruptibly(path: &Path, options: &PathOpenOptions) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let writing = options.write || options.append;
+    let mut flags = libc::O_CLOEXEC;
+    flags |= match (options.read, writing) {
+        (true, true) => libc::O_RDWR,
+        (false, true) => libc::O_WRONLY,
+        _ => libc::O_RDONLY,
+    };
+    for (wanted, flag) in [
+        (options.append, libc::O_APPEND),
+        (options.truncate, libc::O_TRUNC),
+        (options.create, libc::O_CREAT),
+        (options.create_new, libc::O_CREAT | libc::O_EXCL),
+        (options.nofollow, libc::O_NOFOLLOW),
+    ] {
+        if wanted {
+            flags |= flag;
         }
     }
-    ambient_options.open(path)
+
+    loop {
+        let descriptor = unsafe { libc::open(name.as_ptr(), flags, options.mode as libc::c_uint) };
+        if descriptor >= 0 {
+            return Ok(unsafe { File::from_raw_fd(descriptor) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted
+            || crate::nano::CONTROL_C_WAS_PRESSED.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(error);
+        }
+    }
 }
 
 fn open_path(path: &Path) -> io::Result<File> {
@@ -315,7 +352,7 @@ fn rename_into_directory_on_windows(
     let mut buffer = vec![0u64; length.div_ceil(std::mem::size_of::<u64>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = u8::from(true);
         (*info).RootDirectory = HANDLE(parent.as_raw_handle());
         (*info).FileNameLength = u32::try_from(name_bytes).map_err(io::Error::other)?;
         std::ptr::copy_nonoverlapping(
@@ -605,6 +642,45 @@ impl StagingFile {
             Self::Capability(file) => file.persist(destination),
         }
     }
+
+    /// Replace the contents of the given file with those of the staging file.
+    #[cfg(not(feature = "tiny"))]
+    fn copy_into(&mut self, destination: &mut File) -> io::Result<()> {
+        self.as_file_mut().seek(SeekFrom::Start(0))?;
+        destination.set_len(0)?;
+        destination.seek(SeekFrom::Start(0))?;
+        io::copy(self.as_file_mut(), destination)?;
+        destination.sync_all()
+    }
+
+    /// Do not remove the staging file, and tell where it is.
+    #[cfg(not(feature = "tiny"))]
+    fn keep(self) -> Option<PathBuf> {
+        match self {
+            Self::Ambient(file) => file.keep().ok().map(|(_, path)| path),
+            Self::Capability(mut file) => {
+                file.installed = true;
+                Some(file.relative_path.clone())
+            }
+        }
+    }
+}
+
+/// Create a file for composing the new contents of the given file: in the
+/// directory for temporary files, or else next to it.
+#[cfg(not(feature = "tiny"))]
+fn create_composition_file(target: &Path) -> io::Result<StagingFile> {
+    const PREFIX: &str = ".nano-prepend.";
+
+    #[cfg(feature = "operatingdir")]
+    let is_confined = with_state(|s| s.operating_dir.is_some());
+    #[cfg(not(feature = "operatingdir"))]
+    let is_confined = false;
+
+    if !is_confined && let Ok(file) = tempfile::Builder::new().prefix(PREFIX).tempfile() {
+        return Ok(StagingFile::Ambient(file));
+    }
+    create_staging_file(usable_parent(target), PREFIX)
 }
 
 fn create_staging_file(parent: &Path, prefix: &str) -> io::Result<StagingFile> {
@@ -689,6 +765,10 @@ fn printable_path(path: &Path) -> String {
 pub fn expand_leading_tilde_path(path: &Path) -> PathBuf {
     use std::path::Component;
 
+    if path == Path::new("~") {
+        return path.to_path_buf();
+    }
+
     let mut components = path.components();
     let first = match components.next() {
         Some(Component::Normal(component)) => component,
@@ -738,9 +818,50 @@ pub fn expand_leading_tilde_path(path: &Path) -> PathBuf {
     }
 }
 
-fn set_openfile_filename(openfile: &mut OpenFileStruct, path: PathBuf) {
-    openfile.filename = printable_path(&path);
-    openfile.filename_path = path;
+/// Find the file that a displayed or typed name stands for: expand a leading
+/// tilde, and when a component with replacement characters does not exist, use
+/// the one entry in its directory that gets displayed like that.
+pub fn exact_path(name: impl AsRef<Path>) -> PathBuf {
+    let path = expand_leading_tilde_path(name.as_ref());
+    let is_inexact = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+
+    if !path.to_str().is_some_and(is_inexact) {
+        return path;
+    }
+
+    let mut exact = PathBuf::new();
+    for component in path.components() {
+        let shown = component.as_os_str().to_string_lossy();
+        if is_inexact(&shown) && !path_exists_nofollow(&exact.join(component)).unwrap_or(true) {
+            let folder = if exact.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                exact.as_path()
+            };
+            let mut alikes = confined_read_dir(folder)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.to_string_lossy() == shown);
+            if let (Some(only), None) = (alikes.next(), alikes.next()) {
+                exact.push(only);
+                continue;
+            }
+        }
+        exact.push(component);
+    }
+    exact
+}
+
+/// Set the name of the current buffer.
+fn set_buffer_name(path: PathBuf) {
+    let fullname = get_full_path_buf(&path);
+    with_state_mut(|s| {
+        if let Some(of) = s.openfile.as_mut() {
+            of.filename = printable_path(&path);
+            of.filename_path = path;
+            of.fullname = fullname;
+        }
+    });
 }
 
 fn openfile_filename_path(openfile: &OpenFileStruct) -> Option<&Path> {
@@ -915,7 +1036,6 @@ fn do_prompt(
     history_kind: Option<crate::history::HistoryKind>,
     refresh: fn(),
     msg: &str,
-    _extra: &str,
 ) -> i32 {
     crate::prompt::do_prompt(menu, Some(given), history_kind, Some(refresh), msg)
 }
@@ -1040,22 +1160,6 @@ fn open_and_check_lockfile(lockfilename: &Path, write_access: bool) -> io::Resul
         }
     }
     Ok(file)
-}
-
-/// Open an existing lock for inspection.  GNU nano reads it with O_RDONLY so
-/// that any readable lock still triggers the "open anyway?" prompt; requiring
-/// write access here would silently skip that prompt whenever the lock is not
-/// writable by us (say, foreign-owned in a shared directory).  A write-capable
-/// descriptor is still preferred so a takeover can reuse it; the flag reports
-/// which one we got.
-#[cfg(not(feature = "tiny"))]
-fn open_existing_lockfile(lockfilename: &Path) -> io::Result<(File, bool)> {
-    match open_and_check_lockfile(lockfilename, true) {
-        Ok(file) => Ok((file, true)),
-        Err(write_error) => open_and_check_lockfile(lockfilename, false)
-            .map(|file| (file, false))
-            .map_err(|_| write_error),
-    }
 }
 
 #[cfg(all(windows, not(feature = "tiny")))]
@@ -1287,8 +1391,7 @@ pub fn write_lockfile(
     let result = lockfile
         .seek(SeekFrom::Start(0))
         .and_then(|_| lockfile.set_len(0))
-        .and_then(|_| lockfile.write_all(&lockdata))
-        .and_then(|_| lockfile.sync_all());
+        .and_then(|_| lockfile.write_all(&lockdata));
     if let Err(error) = result {
         statusline(
             MessageType::Mild,
@@ -1343,8 +1446,7 @@ pub const SKIPTHISFILE: i32 = -2;
  * First check if a lock file already exists.  If so, and ask_the_user is TRUE,
  * ask whether to open the corresponding file anyway.  Return SKIPTHISFILE when
  * the user answers "No", return the lock filename on success, and return None on
- * failure.  A readable-but-unwritable lock still gets the prompt; after an
- * affirmative answer a failed takeover continues unlocked, as in C.  Rust
+ * failure.  Rust
  * retains the acquired descriptor alongside the pathname, and a special
  * Err(()) means SKIPTHISFILE. */
 #[cfg(not(feature = "tiny"))]
@@ -1379,7 +1481,7 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
         napms(1200);
     } else if lock_exists {
         // Read and parse the lock file
-        match open_existing_lockfile(&lockfilename) {
+        match open_and_check_lockfile(&lockfilename, false) {
             Err(e) => {
                 statusline(
                     MessageType::Alert,
@@ -1387,7 +1489,7 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
                 );
                 return Ok(None);
             }
-            Ok((mut f, writable)) => {
+            Ok(mut f) => {
                 let mut lockbuf = Vec::with_capacity(LOCKSIZE);
                 let readamt = match (&mut f)
                     .take((LOCKSIZE + 1) as u64)
@@ -1462,29 +1564,21 @@ pub fn do_lockfile(filename: &Path, ask_the_user: bool) -> Result<Option<(PathBu
                     wipe_statusbar();
                     return Err(());
                 }
-
-                // Override the stale lock through the exact descriptor that we
-                // inspected.  A swapped directory entry is neither unlinked nor
-                // overwritten and causes the identity checks to fail closed.
-                if writable && write_lockfile(&mut f, &lockfilename, filename, false) {
-                    return Ok(Some((lockfilename, f)));
-                }
-                if !writable {
-                    // The lock was only readable (for instance a foreign-owned
-                    // one): reopen the same name for writing -- never creating,
-                    // never following links -- and re-run the identity checks.
-                    drop(f);
-                    if let Ok(mut takeover) = open_and_check_lockfile(&lockfilename, true) {
-                        if write_lockfile(&mut takeover, &lockfilename, filename, false) {
-                            return Ok(Some((lockfilename, takeover)));
-                        }
-                    }
-                }
-                // The user chose to open anyway but the lock could not be
-                // taken over: continue unlocked, like GNU nano when its
-                // write_lockfile fails after an affirmative answer.
             }
         }
+    }
+
+    // Remove the lock that is to be overridden.  Creating the new one fails
+    // when something else has taken the name in the meantime.
+    if lock_exists
+        && let Err(error) = remove_path(&lockfilename)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        statusline(
+            MessageType::Mild,
+            &format!("Error deleting lock file {}: {}", lockfilename_str, error),
+        );
+        return Ok(None);
     }
 
     Ok(create_lockfile(&lockfilename, filename, false).map(|lockfile| (lockfilename, lockfile)))
@@ -1599,7 +1693,7 @@ pub fn has_valid_path(filename: impl AsRef<Path>) -> bool {
     // Check if it's the current directory
     if parentdir_str == "." {
         let current = std::env::current_dir();
-        let gone = current.is_err();
+        let gone = current.is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if gone {
             statusline(MessageType::Alert, "The working directory has disappeared");
             return false;
@@ -1673,6 +1767,7 @@ pub fn has_valid_path(filename: impl AsRef<Path>) -> bool {
                                 MessageType::Mild,
                                 &format!("Directory '{}' is not writable", parentdir_str),
                             );
+                            return false;
                         }
                     }
                 }
@@ -1813,12 +1908,9 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
 
     #[cfg(feature = "operatingdir")]
     {
-        let confined = with_state(|s| {
-            s.operating_dir
-                .as_deref()
-                .map(|_od| outside_of_confinement_path(filename, false))
-                .unwrap_or(false)
-        });
+        // Checking a path may look up the home directory and store it in STATE.
+        let has_operating_dir = with_state(|s| s.operating_dir.is_some());
+        let confined = has_operating_dir && outside_of_confinement_path(filename, false);
         if confined {
             let od = state().operating_dir.clone().unwrap_or_default();
             statusline(
@@ -1830,7 +1922,7 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
     }
 
     // The authoritative path; convert to a string only for display.
-    let realname = expand_leading_tilde_path(filename);
+    let realname = exact_path(filename);
     let realname_str = printable_path(&realname);
 
     // Don't try to open directories, character files, or block files.
@@ -1839,7 +1931,7 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
             if info.is_dir {
                 statusline(
                     MessageType::Alert,
-                    &format!("\"{}\" is a directory", realname_str),
+                    &format!("'{}' is a directory", realname_str),
                 );
                 return false;
             }
@@ -1847,16 +1939,13 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
             if info.is_special {
                 statusline(
                     MessageType::Alert,
-                    &format!("\"{}\" is a device file", realname_str),
+                    &format!("'{}' is a device file", realname_str),
                 );
                 return false;
             }
             #[cfg(feature = "tiny")]
             if info.is_fifo {
-                statusline(
-                    MessageType::Alert,
-                    &format!("\"{}\" is a FIFO", realname_str),
-                );
+                statusline(MessageType::Alert, &format!("'{}' is a FIFO", realname_str));
                 return false;
             }
             #[cfg(all(not(feature = "tiny"), unix))]
@@ -1865,10 +1954,16 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
                 if new_one && (info.mode & 0o222) == 0 && euid == ROOT_UID {
                     statusline(
                         MessageType::Alert,
-                        &format!("{} is meant to be read-only", realname_str),
+                        &format!("'{}' is meant to be read-only", realname_str),
                     );
                 }
             }
+        } else if realname_str.ends_with(std::path::is_separator) {
+            statusline(
+                MessageType::Alert,
+                &format!("'{}' is an invalid filename", realname_str),
+            );
+            return false;
         }
     }
 
@@ -1954,9 +2049,9 @@ pub fn open_buffer_impl(filename: impl AsRef<Path>, new_one: bool) -> bool {
 
     // For a new buffer, store filename and put cursor at start of buffer.
     if descriptor >= 0 && new_one {
+        set_buffer_name(realname.clone());
         with_state_mut(|s| {
             if let Some(ref mut of) = s.openfile {
-                set_openfile_filename(of, realname.clone());
                 let filetop = of.filetop.clone();
                 of.current = filetop;
                 of.current_x = 0;
@@ -2055,7 +2150,7 @@ pub fn prepare_for_display() {
 }
 
 // ---------------------------------------------------------------------------
-// MULTIBUFFER functions
+// NEW_BUFFER functions
 // ---------------------------------------------------------------------------
 
 /* C: void mention_name_and_linecount(void)
@@ -2094,22 +2189,17 @@ pub fn mention_name_and_linecount() {
                 .map(|of| of.fmt)
                 .unwrap_or(FormatType::Unspecified)
         });
-        if fmt == FormatType::DosFile || fmt == FormatType::MacFile {
+        if fmt == FormatType::DosFile {
             let name = if filename.is_empty() {
                 "New Buffer"
             } else {
                 // C shows only the last path component here.
                 crate::utils::tail(&filename)
             };
-            let format_name = if fmt == FormatType::DosFile {
-                "DOS"
-            } else {
-                "Mac"
-            };
             let msg = if count == 1 {
-                format!("{} -- {} line ({})", name, count, format_name)
+                format!("{} -- {} line (DOS)", name, count)
             } else {
-                format!("{} -- {} lines ({})", name, count, format_name)
+                format!("{} -- {} lines (DOS)", name, count)
             };
             statusline(MessageType::Hush, &msg);
             return;
@@ -2203,17 +2293,17 @@ pub fn switch_to_next_buffer() {
 }
 
 /// Rotate the buffer ring (without redecorating) until the buffer with the
-/// given filename is current.  Returns false (with the original buffer
+/// given absolute name is current.  Returns false (with the original buffer
 /// restored as current) when no open buffer has that name.
 /// C equivalent: the openfile->next walk in do_linter.
 #[cfg(feature = "multibuffer")]
-pub fn rotate_to_buffer_named(name: &str) -> bool {
+pub fn rotate_to_buffer_named(fullname: &Path) -> bool {
     let total = with_state(|s| s.buffer_ring.len() + usize::from(s.openfile.is_some()));
     for _ in 0..total {
         let matches = with_state(|s| {
             s.openfile
                 .as_ref()
-                .map(|f| f.filename == name)
+                .map(|f| f.fullname.as_deref() == Some(fullname))
                 .unwrap_or(false)
         });
         if matches {
@@ -2260,25 +2350,17 @@ pub fn encode_data(buf: &[u8]) -> LineData {
 
 /// Detect the file's format from its first line separator, as GNU nano does:
 /// a CR directly before the first LF is DOS, and a bare LF is Unix.  A stray
-/// CR anywhere else is ordinary line data and never selects Mac format on
-/// load (Mac line endings are only produced by the explicit M-M write-out
-/// toggle).  With conversion disabled, only LF is structural and CR remains
-/// document data.
+/// CR anywhere else is ordinary line data.  With conversion disabled, only LF
+/// is structural and CR remains document data.
 fn detect_format(content: &[u8], convert: bool) -> FormatType {
     if !convert {
         return FormatType::NixFile;
     }
 
-    let mut index = 0;
-    while index < content.len() {
-        match content[index] {
-            b'\n' => return FormatType::NixFile,
-            b'\r' if content.get(index + 1) == Some(&b'\n') => return FormatType::DosFile,
-            _ => index += 1,
-        }
+    match content.iter().position(|&byte| byte == b'\n') {
+        Some(at) if at > 0 && content[at - 1] == b'\r' => FormatType::DosFile,
+        _ => FormatType::NixFile,
     }
-
-    FormatType::NixFile
 }
 
 /// Split external bytes into nano lines while preserving every non-separator
@@ -2289,16 +2371,17 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
 
     let mut lines = Vec::new();
     let mut start = 0usize;
-    let mut index = 0usize;
     let mut count = 0usize;
 
-    while index < content.len() {
-        if content[index] != b'\n' {
-            index += 1;
-            continue;
+    while start < content.len() {
+        // The standard library searches a slice much faster than a loop does.
+        let length = (&content[start..]).skip_until(b'\n').unwrap_or(0);
+        let next = start + length;
+        if content[next - 1] != b'\n' {
+            break;
         }
 
-        let mut end = index;
+        let mut end = next - 1;
         if convert && end > start && content[end - 1] == b'\r' {
             // GNU nano strips a CR directly before every LF once conversion
             // is enabled; only the first separator determines the format
@@ -2307,8 +2390,7 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
         }
         lines.push(encode_data(&content[start..end]));
         count += 1;
-        index += 1;
-        start = index;
+        start = next;
     }
 
     if start == content.len() {
@@ -2325,7 +2407,6 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
 fn separator_for_format(format: FormatType) -> &'static [u8] {
     match format {
         FormatType::DosFile => b"\r\n",
-        FormatType::MacFile => b"\r",
         _ => b"\n",
     }
 }
@@ -2513,14 +2594,7 @@ pub fn read_file_impl<R: Read>(
             // No blurb for new buffers with --zero or --mini
         } else {
             #[cfg(not(feature = "tiny"))]
-            if format == FormatType::MacFile {
-                let msg = if num_lines == 1 {
-                    format!("Read {} line (converted from Mac format)", num_lines)
-                } else {
-                    format!("Read {} lines (converted from Mac format)", num_lines)
-                };
-                statusline(MessageType::Remark, &msg);
-            } else if format == FormatType::DosFile {
+            if format == FormatType::DosFile {
                 let msg = if num_lines == 1 {
                     format!("Read {} line (converted from DOS format)", num_lines)
                 } else {
@@ -2584,8 +2658,11 @@ pub fn read_file_impl<R: Read>(
 // Returns 0=new file, -1=failure, or the file descriptor on success.
 // ---------------------------------------------------------------------------
 pub fn open_file_impl(filename: &Path, new_one: bool, out_file: &mut Option<File>) -> i32 {
-    let full_filename = get_full_path_buf(filename);
-    let resolved: PathBuf = full_filename.unwrap_or_else(|| filename.to_path_buf());
+    // Use the name as given when its absolute form is of no use, for example
+    // because some directory above it may not be read.
+    let resolved: PathBuf = get_full_path_buf(filename)
+        .filter(|full| path_info(full).is_ok())
+        .unwrap_or_else(|| filename.to_path_buf());
 
     // Check if it's a FIFO
     #[cfg(not(feature = "tiny"))]
@@ -2620,7 +2697,7 @@ pub fn open_file_impl(filename: &Path, new_one: bool, out_file: &mut Option<File
             } else if err_kind == io::ErrorKind::NotFound {
                 statusline(
                     MessageType::Alert,
-                    &format!("File \"{}\" not found", printable_path(filename)),
+                    &format!("File '{}' not found", printable_path(filename)),
                 );
                 -1
             } else if err_kind == io::ErrorKind::Interrupted {
@@ -2682,13 +2759,6 @@ pub fn get_next_filename_path(name: impl AsRef<Path>, suffix: &str) -> PathBuf {
     }
 
     PathBuf::new()
-}
-
-pub fn get_next_filename(name: &str, suffix: &str) -> String {
-    get_next_filename_path(name, suffix)
-        .into_os_string()
-        .into_string()
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -2961,7 +3031,7 @@ fn command_input_snapshot() -> Vec<u8> {
     // instead -- its marked region, or its whole text when unmarked
     // (C files.c:1045-1053).
     #[cfg(feature = "multibuffer")]
-    let from_prev = ISSET!(MULTIBUFFER);
+    let from_prev = ISSET!(NEW_BUFFER);
     #[cfg(not(feature = "multibuffer"))]
     let from_prev = false;
 
@@ -3066,6 +3136,13 @@ pub fn execute_command(command: &str) {
         } else {
             command
         };
+        let was_lineno = with_state(|s| {
+            s.openfile
+                .as_ref()
+                .filter(|buffer| buffer.mark.is_none())
+                .and_then(|buffer| buffer.current.as_ref())
+                .map(|line| line.borrow().lineno)
+        });
         let input_was_marked = should_pipe
             && with_state(|s| {
                 s.openfile
@@ -3081,7 +3158,7 @@ pub fn execute_command(command: &str) {
 
         // A filter writes stdout and stderr to separate secure staging files.
         // The document is replaced only after both child processes succeed.
-        let mut filter_stdout = if filter_mode {
+        let filter_stdout = if filter_mode {
             match tempfile::NamedTempFile::new() {
                 Ok(file) => Some(file),
                 Err(error) => {
@@ -3377,29 +3454,20 @@ pub fn execute_command(command: &str) {
         } else if !sender_ok {
             statusline(MessageType::Alert, "Piping failed");
         } else if filter_mode {
-            let output = filter_stdout.as_mut().expect("filter stdout staging");
-            let staged_ok = output
-                .as_file_mut()
-                .flush()
-                .and_then(|_| output.as_file().sync_all());
-            if let Err(error) = staged_ok {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not sync filter output: {}", error),
-                );
+            let output = filter_stdout.as_ref().expect("filter stdout staging");
+            let output_path = output.path().to_string_lossy().into_owned();
+            let action = if input_was_marked {
+                UndoType::Cut
             } else {
-                let output_path = output.path().to_string_lossy().into_owned();
-                let action = if input_was_marked {
-                    UndoType::Cut
-                } else {
-                    UndoType::CutToEof
-                };
-                if crate::text::replace_buffer(&output_path, action, "filtering") {
-                    update_undo(UndoType::CoupleEnd);
-                    statusline(MessageType::Remark, "Buffer has been filtered");
-                } else {
-                    statusline(MessageType::Alert, "Could not apply filter output");
+                UndoType::CutToEof
+            };
+            if crate::text::replace_buffer(&output_path, action, "filtering") {
+                if let Some(lineno) = was_lineno {
+                    crate::search::goto_line_posx(lineno, 0);
                 }
+                update_undo(UndoType::CoupleEnd);
+            } else {
+                statusline(MessageType::Alert, "Could not apply filter output");
             }
         }
 
@@ -3435,7 +3503,7 @@ pub fn insert_a_file_or(execute: bool) {
     let mut given = String::new();
 
     #[cfg(feature = "multibuffer")]
-    let was_multibuffer = ISSET!(MULTIBUFFER);
+    let was_multibuffer = ISSET!(NEW_BUFFER);
 
     state_mut().as_an_at = false;
     state_mut().ran_a_tool = false;
@@ -3456,7 +3524,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(not(feature = "tiny"))]
         if execute {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 msg = "Command to execute in new buffer";
             } else {
                 msg = "Command to execute";
@@ -3467,7 +3535,7 @@ pub fn insert_a_file_or(execute: bool) {
             }
         } else {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 #[cfg(not(feature = "tiny"))]
                 if ISSET!(NO_CONVERT) {
                     msg = "File to read unconverted into new buffer [from %s]";
@@ -3533,12 +3601,11 @@ pub fn insert_a_file_or(execute: bool) {
                 None
             },
             edit_refresh,
-            msg,
-            prompt_default,
+            &msg.replace("%s", prompt_default),
         );
 
         let ran = state().ran_a_tool;
-        let multibuf = ISSET!(MULTIBUFFER);
+        let multibuf = ISSET!(NEW_BUFFER);
 
         if response == -1 || (response == -2 && !multibuf) {
             statusbar("Cancelled");
@@ -3567,7 +3634,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(feature = "multibuffer")]
         if function == Some(crate::global::flip_newbuffer as FuncPtr) {
             if !ISSET!(VIEW_MODE) {
-                TOGGLE!(MULTIBUFFER);
+                TOGGLE!(NEW_BUFFER);
             } else {
                 beep();
             }
@@ -3605,7 +3672,7 @@ pub fn insert_a_file_or(execute: bool) {
         }
 
         // If we don't have a file yet, go back to the prompt.
-        let multibuf2 = ISSET!(MULTIBUFFER);
+        let multibuf2 = ISSET!(NEW_BUFFER);
         if response != 0 && (!multibuf2 || response != -2) {
             continue;
         }
@@ -3615,7 +3682,7 @@ pub fn insert_a_file_or(execute: bool) {
         #[cfg(not(feature = "tiny"))]
         if execute {
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 open_buffer_impl("", true);
             }
 
@@ -3630,7 +3697,7 @@ pub fn insert_a_file_or(execute: bool) {
             }
 
             #[cfg(feature = "multibuffer")]
-            if ISSET!(MULTIBUFFER) {
+            if ISSET!(NEW_BUFFER) {
                 with_state_mut(|s| {
                     if let Some(ref mut of) = s.openfile {
                         let filetop = of.filetop.clone();
@@ -3642,11 +3709,11 @@ pub fn insert_a_file_or(execute: bool) {
                 set_modified();
             }
         } else {
-            open_buffer_impl(&final_answer, ISSET!(MULTIBUFFER));
+            open_buffer_impl(&final_answer, ISSET!(NEW_BUFFER));
         }
 
         #[cfg(feature = "multibuffer")]
-        if ISSET!(MULTIBUFFER) {
+        if ISSET!(NEW_BUFFER) {
             #[cfg(feature = "histories")]
             if ISSET!(POSITIONLOG) {
                 #[cfg(not(feature = "tiny"))]
@@ -3677,9 +3744,9 @@ pub fn insert_a_file_or(execute: bool) {
 
     #[cfg(feature = "multibuffer")]
     if was_multibuffer {
-        SET!(MULTIBUFFER);
+        SET!(NEW_BUFFER);
     } else {
-        UNSET!(MULTIBUFFER);
+        UNSET!(NEW_BUFFER);
     }
 }
 
@@ -3758,7 +3825,7 @@ pub fn get_full_path(origpath: &str) -> Option<String> {
     Some(full_path_display(&full))
 }
 
-fn full_path_display(full: &Path) -> String {
+pub(crate) fn full_path_display(full: &Path) -> String {
     let mut display = printable_path(full);
     if full.is_dir() && full.parent().is_some() && !display.ends_with(std::path::MAIN_SEPARATOR) {
         display.push(std::path::MAIN_SEPARATOR);
@@ -4109,30 +4176,53 @@ pub fn copy_file(mut inn: File, mut out: File, close_out: bool) -> i32 {
 // make_backup_of (!NANO_TINY) — create a backup copy of the file
 // C: bool make_backup_of(char *realname, struct stat fileinfo)
 // ---------------------------------------------------------------------------
+/// The name that a file gets in the backup directory: its full path with every
+/// separator replaced by an exclamation mark, like GNU nano does it.  When that
+/// is too long for a file name, only the end of it is used, after a hash that
+/// tells such names apart.
 #[cfg(not(feature = "tiny"))]
-fn backup_path_key(path: &Path) -> String {
-    use std::fmt::Write as _;
+fn flattened_path(path: &Path) -> std::ffi::OsString {
+    // Leave room for a "~.99999".
+    const LONGEST: usize = 255 - 7;
 
-    let mut encoded = String::from("p");
+    #[cfg(unix)]
+    let mut name = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let mut name = path.to_string_lossy().into_owned().into_bytes();
+
+    let digest = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&name)
+    };
+    for byte in &mut name {
+        if *byte == b'/' || (cfg!(windows) && br#"\:?*"<>|"#.contains(byte)) {
+            *byte = b'!';
+        }
+    }
+
+    if name.len() > LONGEST {
+        let mut shortened: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        shortened.push('!');
+        let mut start = name.len() - (LONGEST - shortened.len());
+        // Do not begin halfway a character.
+        while start < name.len() && name[start] & 0xC0 == 0x80 {
+            start += 1;
+        }
+        let mut whole = shortened.into_bytes();
+        whole.extend_from_slice(&name[start..]);
+        name = whole;
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-        for byte in path.as_os_str().as_bytes() {
-            let _ = write!(encoded, "{:02X}", byte);
-        }
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(name)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        for unit in path.as_os_str().encode_wide() {
-            let _ = write!(encoded, "{:04X}", unit);
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    for byte in path.to_string_lossy().as_bytes() {
-        let _ = write!(encoded, "{:02X}", byte);
-    }
-    encoded
+    #[cfg(not(unix))]
+    String::from_utf8_lossy(&name).into_owned().into()
 }
 
 #[cfg(not(feature = "tiny"))]
@@ -4151,7 +4241,8 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
 
     // C tries the backup beside the original once; when that fails it
     // retries inside the home directory before giving up (files.c:1653-1676).
-    let homedir = std::env::var_os("HOME").map(PathBuf::from);
+    crate::utils::get_homedir();
+    let homedir = state().homedir_raw.clone();
     let mut second_attempt = false;
     let mut failure: Option<(String, Option<io::Error>)> = None;
 
@@ -4168,9 +4259,7 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
                 Some(home) => home.clone(),
                 None => break,
             };
-            let lossy = realname.to_string_lossy().into_owned();
-            let tail = crate::utils::tail(&lossy);
-            get_next_filename_path(home.join(tail), "~")
+            get_next_filename_path(home.join(realname.file_name().unwrap_or_default()), "~")
         } else if backup_dir.is_none() {
             // Byte-preserving "<name>~" so a non-UTF-8 file backs up beside itself.
             let mut name = realname.as_os_str().to_os_string();
@@ -4179,16 +4268,13 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
         } else {
             let bd = backup_dir.as_ref().unwrap();
             let source_path = get_full_path_buf(realname).unwrap_or_else(|| realname.to_path_buf());
-            // backup_path_key hex-encodes the path bytes, so the result is plain
-            // ASCII and safe to handle as a string.
-            let thename = backup_path_key(&source_path);
-            let base = Path::new(bd).join(thename).to_string_lossy().into_owned();
-            let next = get_next_filename(&base, "~");
-            if next.is_empty() {
+            let next =
+                get_next_filename_path(Path::new(bd).join(flattened_path(&source_path)), "~");
+            if next.as_os_str().is_empty() {
                 failure = Some(("Too many existing backup files".to_string(), None));
                 break;
             }
-            PathBuf::from(next)
+            next
         };
 
         macro_rules! bail {
@@ -4220,7 +4306,10 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
         };
         let mut original = match original {
             Ok(file) => file,
-            Err(error) => bail!(format!("Cannot read original file: {}", error), error),
+            Err(error) => {
+                failure = Some((format!("Cannot read original file: {}", error), Some(error)));
+                break;
+            }
         };
 
         // Stage beside the destination so the final rename is atomic.  tempfile
@@ -4241,16 +4330,23 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::io::AsRawFd;
             let fd = staging.as_file().as_raw_fd();
-            let ownership = unsafe { libc::fchown(fd, fileinfo.st_uid, fileinfo.st_gid) };
-            if ownership != 0 {
+            // Ignore permission errors: a normal user cannot change the owner,
+            // and the backup was created with just access for the user.
+            let is_fatal = |error: &io::Error| error.raw_os_error() != Some(libc::EPERM);
+            if unsafe { libc::fchown(fd, fileinfo.st_uid, fileinfo.st_gid) } != 0 {
                 let error = io::Error::last_os_error();
-                bail!("Cannot preserve backup ownership".to_string(), error);
+                if is_fatal(&error) {
+                    bail!("Cannot preserve backup ownership".to_string(), error);
+                }
             }
             let permissions = std::fs::Permissions::from_mode(fileinfo.st_mode & 0o7777);
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
+            if let Err(error) = staging.as_file().set_permissions(permissions)
+                && is_fatal(&error)
+            {
                 bail!("Cannot preserve backup permissions".to_string(), error);
             }
 
+            // Failing to set the timestamps is unimportant.
             let times = [
                 libc::timespec {
                     tv_sec: fileinfo.st_atime,
@@ -4261,10 +4357,7 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
                     tv_nsec: fileinfo.st_mtime_nsec,
                 },
             ];
-            if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
-                let error = io::Error::last_os_error();
-                bail!("Cannot preserve backup timestamps".to_string(), error);
-            }
+            let _ = unsafe { libc::futimens(fd, times.as_ptr()) };
         }
 
         if let Err(error) = staging.as_file_mut().flush() {
@@ -4279,10 +4372,9 @@ fn make_backup_from(realname: &Path, fileinfo: &FileStat, source: Option<&File>)
             Err(error) => bail!(format!("Cannot install backup: {}", error), error),
         }
 
+        // Not every file system can sync a directory.
         #[cfg(unix)]
-        if let Err(error) = sync_parent_of(&backupname) {
-            bail!(format!("Cannot sync backup directory: {}", error), error);
-        }
+        let _ = sync_parent_of(&backupname);
 
         return true;
     }
@@ -4472,12 +4564,9 @@ pub fn write_file(
 
     #[cfg(feature = "operatingdir")]
     if normal {
-        let confined = with_state(|s| {
-            s.operating_dir
-                .as_deref()
-                .map(|_od| outside_of_confinement_path(&realname, false))
-                .unwrap_or(false)
-        });
+        // Checking a path may look up the home directory and store it in STATE.
+        let has_operating_dir = with_state(|s| s.operating_dir.is_some());
+        let confined = has_operating_dir && outside_of_confinement_path(&realname, false);
         if confined {
             let od = state().operating_dir.clone().unwrap_or_default();
             statusline(
@@ -4492,10 +4581,6 @@ pub fn write_file(
     let mut prepend_staging: Option<StagingFile> = None;
     #[cfg(not(feature = "tiny"))]
     let mut prepend_source: Option<File> = None;
-    #[cfg(all(not(feature = "tiny"), not(unix)))]
-    let mut prepend_permissions: Option<std::fs::Permissions> = None;
-    #[cfg(all(not(feature = "tiny"), unix))]
-    let mut prepend_statinfo: Option<FileStat> = None;
     let mut lineswritten: usize = 0;
 
     #[cfg(not(feature = "tiny"))]
@@ -4505,13 +4590,15 @@ pub fn write_file(
     // here, before the backup, and bound to that object; the backup is then
     // read from the same descriptor.
     #[cfg(not(feature = "tiny"))]
-    let checked = take_checked_target(&realname).filter(|_| {
+    let checked = take_checked_target(&realname).filter(|checked| {
         normal
             && thefile.is_none()
-            && matches!(
-                method,
-                KindOfWritingType::Overwrite | KindOfWritingType::Append
-            )
+            && match method {
+                KindOfWritingType::Overwrite | KindOfWritingType::Append => true,
+                // Prepending to a file that does not exist must fail, not create it.
+                KindOfWritingType::Prepend => matches!(checked, CheckedTarget::Existing { .. }),
+                _ => false,
+            }
     });
     #[cfg(not(feature = "tiny"))]
     let mut bound_file: Option<File> = None;
@@ -4519,9 +4606,10 @@ pub fn write_file(
     if let Some(checked) = checked {
         block_sigwinch(true);
         install_handler_for_Ctrl_C();
-        // Read access only serves the backup, which is never made of a FIFO;
-        // O_RDWR would also stop the open from waiting for the FIFO's reader.
-        let readable = ISSET!(MAKE_BACKUP)
+        // Read access only serves the backup and prepending, neither of which
+        // is done with a FIFO; O_RDWR would also stop the open from waiting
+        // for the FIFO's reader.
+        let readable = (ISSET!(MAKE_BACKUP) || method == KindOfWritingType::Prepend)
             && !path_info(&realname)
                 .map(|info| info.is_fifo)
                 .unwrap_or(false);
@@ -4530,6 +4618,10 @@ pub fn write_file(
         block_sigwinch(false);
         match opened {
             Ok(file) => bound_file = Some(file),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                statusline(MessageType::Alert, "Interrupted");
+                return false;
+            }
             Err(e) => {
                 statusline(
                     MessageType::Alert,
@@ -4570,9 +4662,8 @@ pub fn write_file(
         }
     }
 
-    // Build a prepend result in a same-directory staging file.  The live
-    // destination is not opened for writing until the complete candidate has
-    // been flushed, synced, and atomically installed.
+    // When prepending, first compose the result in a temporary file.  The
+    // destination is written only when that result is complete.
     #[cfg(not(feature = "tiny"))]
     if method == KindOfWritingType::Prepend {
         let is_fifo = path_info(&realname)
@@ -4596,25 +4687,12 @@ pub fn write_file(
             }
             Ok(f) => f,
         };
-        #[cfg(not(unix))]
-        {
-            prepend_permissions = source
-                .metadata()
-                .ok()
-                .map(|metadata| metadata.permissions());
-        }
-        #[cfg(unix)]
-        {
-            prepend_statinfo = stat_with_alloc(&realname);
-        }
-
-        let parent = usable_parent(&realname);
-        prepend_staging = match create_staging_file(parent, ".nano-prepend.") {
+        prepend_staging = match create_composition_file(&realname) {
             Ok(file) => Some(file),
             Err(error) => {
                 statusline(
                     MessageType::Alert,
-                    &format!("Error creating prepend staging file: {}", error),
+                    &format!("Error writing temp file: {}", error),
                 );
                 return false;
             }
@@ -4649,6 +4727,10 @@ pub fn write_file(
     };
     #[cfg(feature = "tiny")]
     let staged_output: Option<File> = None;
+    #[cfg(not(feature = "tiny"))]
+    let prepend_target = (method == KindOfWritingType::Prepend)
+        .then(|| bound_file.take())
+        .flatten();
     #[cfg(not(feature = "tiny"))]
     let staged_output = staged_output.or(bound_file);
 
@@ -4787,8 +4869,7 @@ pub fn write_file(
             (res, nb.next.is_some(), nb.data.is_empty(), nb.next.clone())
         };
 
-        if data_res.is_err() {
-            let e = io::Error::last_os_error();
+        if let Err(e) = data_res {
             statusline(
                 MessageType::Alert,
                 &format!("Error writing {}: {}", realname_str, e),
@@ -4813,8 +4894,7 @@ pub fn write_file(
         #[cfg(feature = "tiny")]
         let separator = b"\n".as_slice();
 
-        if writer.write_all(separator).is_err() {
-            let e = io::Error::last_os_error();
+        if let Err(e) = writer.write_all(separator) {
             statusline(
                 MessageType::Alert,
                 &format!("Error writing {}: {}", realname_str, e),
@@ -4848,8 +4928,7 @@ pub fn write_file(
                         return false;
                     }
                 };
-                if writer.write_all(&buf[..n]).is_err() {
-                    let e = io::Error::last_os_error();
+                if let Err(e) = writer.write_all(&buf[..n]) {
                     statusline(
                         MessageType::Alert,
                         &format!("Error writing {}: {}", realname_str, e),
@@ -4933,79 +5012,30 @@ pub fn write_file(
             }
         };
 
-        #[cfg(unix)]
-        if let Some(info) = prepend_statinfo.as_ref() {
-            use std::os::unix::fs::PermissionsExt;
-            use std::os::unix::io::AsRawFd;
-            let fd = staging.as_file().as_raw_fd();
-            if unsafe { libc::fchown(fd, info.st_uid, info.st_gid) } != 0 {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving ownership of {}: {}",
-                        realname_str,
-                        io::Error::last_os_error()
-                    ),
-                );
-                return false;
-            }
-            let permissions = std::fs::Permissions::from_mode(info.st_mode & 0o7777);
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving permissions of {}: {}",
-                        realname_str, error
-                    ),
-                );
-                return false;
-            }
+        // Write to the file itself, instead of replacing it, so that symbolic
+        // and hard links, the owner and other attributes stay as they are.
+        let outcome = match prepend_target {
+            Some(target) => Ok(target),
+            None => open_path_with(
+                &realname,
+                PathOpenOptions {
+                    write: true,
+                    ..PathOpenOptions::default()
+                },
+            ),
         }
+        .and_then(|mut target| staging.copy_into(&mut target).map(|_| target));
 
-        #[cfg(not(unix))]
-        if let Some(permissions) = prepend_permissions.take() {
-            if let Err(error) = staging.as_file().set_permissions(permissions) {
-                statusline(
-                    MessageType::Alert,
-                    &format!(
-                        "Error preserving permissions of {}: {}",
-                        realname_str, error
-                    ),
-                );
-                return false;
-            }
-        }
-
-        if let Err(error) = staging
-            .as_file_mut()
-            .flush()
-            .and_then(|_| staging.as_file().sync_all())
-        {
-            statusline(
-                MessageType::Alert,
-                &format!("Error syncing {}: {}", realname_str, error),
-            );
-            return false;
-        }
-
-        match staging.persist(&realname) {
-            Ok(file) => written_stat = file_stat_of(&file),
+        match outcome {
+            Ok(target) => written_stat = file_stat_of(&target),
             Err(error) => {
+                let refuge = staging.keep().unwrap_or_default();
                 statusline(
                     MessageType::Alert,
-                    &format!("Error installing {}: {}", realname_str, error),
+                    &format!("{}; the full text is in {}", error, refuge.display()),
                 );
                 return false;
             }
-        }
-
-        #[cfg(unix)]
-        if let Err(error) = sync_parent_of(&realname) {
-            statusline(
-                MessageType::Alert,
-                &format!("Error syncing directory for {}: {}", realname_str, error),
-            );
-            return false;
         }
     }
 
@@ -5057,11 +5087,7 @@ pub fn write_file(
                 }
             }
 
-            with_state_mut(|s| {
-                if let Some(ref mut of) = s.openfile {
-                    set_openfile_filename(of, realname.clone());
-                }
-            });
+            set_buffer_name(realname.clone());
 
             #[cfg(feature = "color")]
             {
@@ -5165,9 +5191,6 @@ pub fn write_region_to_file(
     let stopper: Option<LinePtr> = if normal && bot_x > 0 && !ISSET!(NO_NEWLINES) {
         let new_node = make_new_node(botline.clone());
         new_node.borrow_mut().data = LineData::empty();
-        if let Some(ref bot) = botline {
-            bot.borrow_mut().next = Some(new_node.clone());
-        }
         Some(new_node)
     } else {
         None
@@ -5290,7 +5313,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
     #[cfg(feature = "extra")]
     let mut did_credits = false;
     #[cfg(not(feature = "tiny"))]
-    let mut checked: Option<CheckedTarget> = None;
+    let mut checked: Option<CheckedTarget>;
 
     loop {
         let response: i32;
@@ -5306,7 +5329,6 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
             });
             match fmt {
                 FormatType::DosFile => " [DOS Format]",
-                FormatType::MacFile => " [Mac Format]",
                 _ => "",
             }
         };
@@ -5370,7 +5392,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
             response = 0;
         } else {
             let prompt_str = format!("{}{}{}", msg, formatstr, backupstr);
-            response = do_prompt(MWRITEFILE, &given, None, edit_refresh, &prompt_str, "");
+            response = do_prompt(MWRITEFILE, &given, None, edit_refresh, &prompt_str);
         }
 
         if response < 0 {
@@ -5412,18 +5434,6 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                             FormatType::NixFile
                         } else {
                             FormatType::DosFile
-                        };
-                    }
-                });
-                continue;
-            }
-            if function == Some(crate::global::mac_format as FuncPtr) {
-                with_state_mut(|s| {
-                    if let Some(ref mut of) = s.openfile {
-                        of.fmt = if of.fmt == FormatType::MacFile {
-                            FormatType::NixFile
-                        } else {
-                            FormatType::MacFile
                         };
                     }
                 });
@@ -5505,42 +5515,22 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
         // else (#79).
         #[cfg(not(feature = "tiny"))]
         {
-            checked = if method == KindOfWritingType::Prepend {
-                None
-            } else {
-                checked_target_of(&answer_target_path(&answer2))
-            };
+            checked = checked_target_of(&answer_target_path(&answer2));
         }
 
         if method == KindOfWritingType::Overwrite {
-            let full_answer = get_full_path(&answer2);
-            let full_filename = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| get_full_path(&of.filename))
+            // The file that will be written.
+            let target = answer_target_path(&answer2);
+            let full_answer = get_full_path_buf(&target);
+            let name_exists = path_exists_nofollow(&target).unwrap_or(false);
+            let do_warning = with_state(|s| {
+                let of = s.openfile.as_ref().expect("an open buffer");
+                match (&full_answer, &of.fullname) {
+                    _ if of.filename.is_empty() => name_exists,
+                    (Some(full_answer), Some(fullname)) => full_answer != fullname,
+                    _ => answer2 != of.filename,
+                }
             });
-            let of_filename_empty = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|of| of.filename.is_empty())
-                    .unwrap_or(true)
-            });
-            let answer_path = full_answer.as_deref().unwrap_or(&answer2);
-            let of_filename_string: String = full_filename.clone().unwrap_or_else(|| {
-                with_state(|s| {
-                    s.openfile
-                        .as_ref()
-                        .map(|of| of.filename.clone())
-                        .unwrap_or_default()
-                })
-            });
-            let of_path: &str = &of_filename_string;
-            let name_exists = path_exists_nofollow(Path::new(answer_path)).unwrap_or(false);
-            let do_warning = if of_filename_empty {
-                name_exists
-            } else {
-                answer_path != of_path
-            };
 
             if do_warning {
                 let restricted = ISSET!(RESTRICTED);
@@ -5575,10 +5565,10 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                 }
 
                 if name_exists {
-                    let question = "File \"%s\" exists; OVERWRITE? ";
+                    let question = "File '%s' exists; OVERWRITE? ";
                     let room = COLS() as isize - breadth(question) as isize + 1;
                     let name = crop_to_fit(&answer2, room);
-                    let message = format!("File \"{}\" exists; OVERWRITE? ", name);
+                    let message = format!("File '{}' exists; OVERWRITE? ", name);
                     choice = ask_user(YESORNO, &message);
                     if choice != YES {
                         continue;
@@ -5601,7 +5591,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
                         });
 
                         if stat_changed {
-                            let new_st = stat_with_alloc(&answer2);
+                            let new_st = stat_with_alloc(&target);
                             let changed = new_st
                                 .as_ref()
                                 .map(|ns| {
@@ -5681,7 +5671,7 @@ pub fn write_it_out(exiting: bool, withprompt: bool) -> i32 {
         }
     }
 
-    write_file(&target, None, NORMAL, method, ANNOTATE) as i32
+    write_file(&target, None, NORMAL, method, !exiting) as i32
 }
 
 /// The path a save to `answer` writes: the buffer's own authoritative path
@@ -5698,7 +5688,7 @@ fn answer_target_path(answer: &str) -> PathBuf {
             }
         })
     })
-    .unwrap_or_else(|| PathBuf::from(answer))
+    .unwrap_or_else(|| exact_path(answer))
 }
 
 /* C: void do_writeout(void)
@@ -5770,28 +5760,21 @@ pub fn expand_leading_tilde(path: &str) -> String {
 // C: int diralphasort(const void *va, const void *vb)
 // ---------------------------------------------------------------------------
 #[cfg(any(feature = "tabcomp", feature = "browser"))]
-pub fn diralphasort(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_is_dir = confined_is_dir(a).unwrap_or(false);
-    let b_is_dir = confined_is_dir(b).unwrap_or(false);
+pub fn diralphasort(names: &mut Vec<String>) {
+    // Look at each name just once, not for every comparison.
+    let mut entries: Vec<(bool, String)> = std::mem::take(names)
+        .into_iter()
+        .map(|name| (!confined_is_dir(&name).unwrap_or(false), name))
+        .collect();
 
-    if a_is_dir && !b_is_dir {
-        return std::cmp::Ordering::Less;
-    }
-    if !a_is_dir && b_is_dir {
-        return std::cmp::Ordering::Greater;
-    }
+    entries.sort_by(|(a_is_file, a), (b_is_file, b)| {
+        a_is_file
+            .cmp(b_is_file)
+            .then_with(|| mbstrcasecmp(a, b).cmp(&0))
+            .then_with(|| a.cmp(b))
+    });
 
-    // Case-insensitive compare
-    let diff = mbstrcasecmp(a, b);
-    if diff != 0 {
-        if diff < 0 {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    } else {
-        a.cmp(b)
-    }
+    names.extend(entries.into_iter().map(|(_, name)| name));
 }
 
 // ---------------------------------------------------------------------------
@@ -5800,8 +5783,7 @@ pub fn diralphasort(a: &str, b: &str) -> std::cmp::Ordering {
 // ---------------------------------------------------------------------------
 #[cfg(feature = "tabcomp")]
 pub fn is_dir(path: &str) -> bool {
-    let expanded = expand_leading_tilde(path);
-    confined_is_dir(&expanded).unwrap_or(false)
+    confined_is_dir(exact_path(path)).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -5878,7 +5860,7 @@ pub fn filename_completion(morsel: &str) -> Vec<String> {
         (present_path.clone(), morsel.to_string())
     };
 
-    let dir = match confined_read_dir(&dirname) {
+    let dir = match confined_read_dir(exact_path(&dirname)) {
         Err(_) => {
             beep();
             return matches;
@@ -6018,7 +6000,7 @@ pub fn input_tab(morsel: &str, place: &mut usize, refresh_func: fn(), listed: &m
     // Show list if more than one possible completion
     if matches.len() > 1 {
         // Sort matches
-        matches.sort_by(|a, b| diralphasort(a, b));
+        diralphasort(&mut matches);
 
         if !*listed {
             beep();
@@ -6036,8 +6018,6 @@ mod tests {
     use crate::definitions::{FormatType, LineData};
     use proptest::prelude::*;
 
-    #[cfg(all(unix, not(feature = "tiny")))]
-    use super::open_existing_lockfile;
     #[cfg(all(not(feature = "tiny"), any(unix, windows)))]
     use super::{create_lockfile, delete_lockfile, open_lockfile_for_create, write_lockfile};
     use super::{
@@ -6217,9 +6197,6 @@ mod tests {
             ),
             format_index in 0u8..2,
         ) {
-            // Loading never auto-selects Mac format any more (a stray CR is
-            // data), so the decode round-trip covers Unix and DOS endings;
-            // Mac separators stay covered by separators_match_each_retained_format.
             let format = match format_index {
                 0 => FormatType::NixFile,
                 _ => FormatType::DosFile,
@@ -6250,8 +6227,7 @@ mod tests {
     #[test]
     fn first_separator_normalizes_mixed_line_endings_like_gnu() {
         let cases: &[(&[u8], &[u8], FormatType)] = &[
-            // A stray CR before the first LF is data, not a Mac marker; the file loads
-            // unchanged instead of being rewritten with CR endings.
+            // A stray CR before the first LF is data.
             (b"a\rb\nc", b"a\rb\nc", FormatType::NixFile),
             (b"a\nb\rc", b"a\nb\rc", FormatType::NixFile),
             (b"a\r\nb\nc", b"a\r\nb\r\nc", FormatType::DosFile),
@@ -6266,6 +6242,22 @@ mod tests {
                 "input={input:?}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "tabcomp")]
+    fn listings_have_directories_first_and_ignore_case() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["zoo", "Bar"] {
+            std::fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        for file in ["b", "C", "a", "A"] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let path = |name| root.path().join(name).to_str().unwrap().to_string();
+        let mut names = ["b", "zoo", "C", "a", "Bar", "A"].map(path).to_vec();
+        super::diralphasort(&mut names);
+        assert_eq!(names, ["Bar", "zoo", "A", "a", "b", "C"].map(path));
     }
 
     #[test]
@@ -6293,7 +6285,7 @@ mod tests {
     fn stray_cr_stays_data_and_file_round_trips_byte_identically() {
         use crate::definitions::FormatType;
 
-        // Issue #56: a lone CR must not flip the whole file to Mac format
+        // Issue #56: a lone CR must not turn the file into one with CR line endings
         // (which split at every CR/LF and rewrote all endings on save).
         let input: &[u8] = b"one\rtwo\nthree\n";
         let (lines, format, count) = decode_file_data(input, true);
@@ -6330,7 +6322,6 @@ mod tests {
 
         assert_eq!(separator_for_format(FormatType::NixFile), b"\n");
         assert_eq!(separator_for_format(FormatType::DosFile), b"\r\n");
-        assert_eq!(separator_for_format(FormatType::MacFile), b"\r");
         assert_eq!(separator_for_format(FormatType::Unspecified), b"\n");
     }
 
@@ -6454,14 +6445,22 @@ mod tests {
 
     #[cfg(not(feature = "tiny"))]
     #[test]
-    fn backup_path_encoding_is_separator_free_and_collision_safe() {
-        use super::backup_path_key;
+    fn backup_names_look_like_those_of_gnu_nano_and_always_fit() {
+        use super::flattened_path;
 
-        let nested = backup_path_key(Path::new("directory/file"));
-        let punctuation = backup_path_key(Path::new("directory!file"));
-        assert_ne!(nested, punctuation);
-        assert!(!nested.contains(['/', '\\']));
-        assert!(!punctuation.contains(['/', '\\']));
+        assert_eq!(
+            flattened_path(Path::new("/home/me/notes.txt")),
+            "!home!me!notes.txt"
+        );
+
+        let deep = format!("/{}/notes", "directory é/".repeat(40));
+        let deeper = format!("/x{deep}");
+        let name = flattened_path(Path::new(&deep));
+        assert!(name.len() <= 255 - "~.99999".len());
+        let name = name.to_str().unwrap();
+        assert!(name.ends_with("!directory é!!notes"));
+        assert!(!name.contains('/'));
+        assert_ne!(name, flattened_path(Path::new(&deeper)).to_str().unwrap());
     }
 
     struct InterruptedOnce {
@@ -6810,28 +6809,23 @@ mod tests {
         std::fs::write(&victim, b"do not truncate").unwrap();
         symlink(&victim, &link).unwrap();
         assert!(open_lockfile_for_create(&link).is_err());
-        assert!(open_existing_lockfile(&link).is_err());
+        assert!(super::open_and_check_lockfile(&link, false).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"do not truncate");
     }
 
     #[cfg(all(unix, not(feature = "tiny")))]
     #[test]
-    fn existing_valid_lock_reopens_write_capable_for_takeover() {
+    fn an_existing_lock_is_replaced_by_our_own() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("document");
-        std::fs::write(&target, b"content\n").unwrap();
+        let document = directory.path().join("document");
+        let lock_path = directory.path().join(".document.swp");
+        std::fs::write(&lock_path, b"a stale lock of another editor").unwrap();
 
-        // A well-formed lock must inspect as write-capable so an "open
-        // anyway?" answer can take it over through the same descriptor.
-        // (Issue #57: inspection used to demand write access up front, so a
-        // readable-but-unwritable lock skipped the prompt entirely.)
-        let (lock_path, held) = super::do_lockfile(&target, false)
-            .unwrap()
-            .expect("lock creation should succeed");
-        drop(held);
-
-        let (_file, writable) = open_existing_lockfile(&lock_path).unwrap();
-        assert!(writable);
+        let (path, file) = super::do_lockfile(&document, false).unwrap().unwrap();
+        assert_eq!(path, lock_path);
+        let contents = std::fs::read(&lock_path).unwrap();
+        assert_eq!(contents[..2], [0x62, 0x30]);
+        assert!(super::delete_lockfile(&lock_path, Some(&file)));
     }
 
     #[cfg(all(unix, not(feature = "tiny")))]
@@ -7287,11 +7281,11 @@ mod tests {
         use super::{command_input_snapshot, make_new_buffer};
         use crate::global::with_state_mut;
 
-        // Issue #58: under MULTIBUFFER the current buffer is the blank
+        // Issue #58: under NEW_BUFFER the current buffer is the blank
         // output target; the piped input must come from openfile->prev.
         let nodes = install_test_buffer(&["original", ""]);
         make_new_buffer();
-        crate::SET!(crate::definitions::MULTIBUFFER);
+        crate::SET!(crate::definitions::NEW_BUFFER);
 
         // Unmarked predecessor: its whole text is piped.
         assert_eq!(command_input_snapshot(), b"original\n");
@@ -7307,7 +7301,7 @@ mod tests {
         // "original"[2..] is "iginal".
         assert_eq!(command_input_snapshot(), b"iginal\n");
 
-        crate::UNSET!(crate::definitions::MULTIBUFFER);
+        crate::UNSET!(crate::definitions::NEW_BUFFER);
         with_state_mut(|s| {
             s.buffer_ring.pop_back();
         });

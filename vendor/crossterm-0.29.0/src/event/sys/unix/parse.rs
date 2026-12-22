@@ -60,37 +60,7 @@ pub(crate) fn parse_event(
                 }
             } else {
                 match buffer[1] {
-                    b'O' => {
-                        if buffer.len() == 2 {
-                            Ok(None)
-                        } else {
-                            match buffer[2] {
-                                b'D' => {
-                                    Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Left.into()))))
-                                }
-                                b'C' => Ok(Some(InternalEvent::Event(Event::Key(
-                                    KeyCode::Right.into(),
-                                )))),
-                                b'A' => {
-                                    Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Up.into()))))
-                                }
-                                b'B' => {
-                                    Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Down.into()))))
-                                }
-                                b'H' => {
-                                    Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Home.into()))))
-                                }
-                                b'F' => {
-                                    Ok(Some(InternalEvent::Event(Event::Key(KeyCode::End.into()))))
-                                }
-                                // F1-F4
-                                val @ b'P'..=b'S' => Ok(Some(InternalEvent::Event(Event::Key(
-                                    KeyCode::F(1 + val - b'P').into(),
-                                )))),
-                                _ => Err(could_not_parse_event_error()),
-                            }
-                        }
-                    }
+                    b'O' => parse_ss3(buffer),
                     b'[' => parse_csi(buffer),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
@@ -140,6 +110,63 @@ pub(crate) fn parse_event(
                 .map(Event::Key)
                 .map(InternalEvent::Event)
         }),
+    }
+}
+
+// Sequences that start with Esc O: cursor and function keys in application mode,
+// the numeric keypad with NumLock off, and modified arrows on older terminals.
+fn parse_ss3(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    let key = |code: KeyCode, modifiers: KeyModifiers| {
+        Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+            code, modifiers,
+        )))))
+    };
+    let arrow = |letter: u8| match letter {
+        b'A' | b'a' => KeyCode::Up,
+        b'B' | b'b' => KeyCode::Down,
+        b'C' | b'c' => KeyCode::Right,
+        _ => KeyCode::Left,
+    };
+
+    match buffer[2..] {
+        [] | [b'1'..=b'8'] | [b'1', b';'] | [b'1', b';', _] => Ok(None),
+
+        [letter @ b'A'..=b'D'] => key(arrow(letter), KeyModifiers::empty()),
+        // Ctrl+arrow on rxvt.
+        [letter @ b'a'..=b'd'] => key(arrow(letter), KeyModifiers::CONTROL),
+        [b'1', b';', b'2', letter @ b'A'..=b'D'] => key(arrow(letter), KeyModifiers::SHIFT),
+        [b'1', b';', b'5', letter @ b'A'..=b'D'] => key(arrow(letter), KeyModifiers::CONTROL),
+        [b'2' | b'3' | b'5', letter @ b'A'..=b'D'] => key(arrow(letter), KeyModifiers::CONTROL),
+
+        // A modifier plus a key on the numeric keypad.
+        [b'2' | b'3' | b'5', b'M'] => key(KeyCode::Enter, KeyModifiers::empty()),
+        [b'2' | b'3' | b'5', code @ b'j'..=b'y'] => {
+            key(KeyCode::Char((code - 0x40) as char), KeyModifiers::empty())
+        }
+
+        [last] => {
+            let code = match last {
+                b'F' => KeyCode::End,
+                b'H' => KeyCode::Home,
+                b'M' => KeyCode::Enter,
+                // F1-F4, and F5-F10 on the Mach console
+                b'P'..=b'Y' => KeyCode::F(1 + last - b'P'),
+                b'j'..=b'm' | b'o' => KeyCode::Char((last - 0x40) as char),
+                b'n' => KeyCode::Delete,
+                b'p' => KeyCode::Insert,
+                b'q' => KeyCode::End,
+                b'r' => KeyCode::Down,
+                b's' => KeyCode::PageDown,
+                b't' => KeyCode::Left,
+                b'v' => KeyCode::Right,
+                b'w' => KeyCode::Home,
+                b'x' => KeyCode::Up,
+                b'y' => KeyCode::PageUp,
+                _ => return Err(could_not_parse_event_error()),
+            };
+            key(code, KeyModifiers::empty())
+        }
+        _ => Err(could_not_parse_event_error()),
     }
 }
 
@@ -885,6 +912,48 @@ mod tests {
     use crate::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent};
 
     use super::*;
+
+    #[test]
+    fn test_parse_ss3() {
+        let parse = |text: &str| parse_event(text.as_bytes(), false).ok().flatten();
+        let key = |code, modifiers| {
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                code, modifiers,
+            ))))
+        };
+        let plain = KeyModifiers::empty();
+
+        assert_eq!(parse("\x1BOA"), key(KeyCode::Up, plain));
+        assert_eq!(parse("\x1BOa"), key(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(parse("\x1BOd"), key(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(
+            parse("\x1BO1;5C"),
+            key(KeyCode::Right, KeyModifiers::CONTROL)
+        );
+        assert_eq!(parse("\x1BO1;2B"), key(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(parse("\x1BO5D"), key(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(parse("\x1BOP"), key(KeyCode::F(1), plain));
+        assert_eq!(parse("\x1BOY"), key(KeyCode::F(10), plain));
+        assert_eq!(parse("\x1BOM"), key(KeyCode::Enter, plain));
+        assert_eq!(parse("\x1BO2p"), key(KeyCode::Char('0'), plain));
+        for (code, symbol) in [('j', '*'), ('k', '+'), ('l', ','), ('m', '-'), ('o', '/')] {
+            assert_eq!(
+                parse(&format!("\x1BO{code}")),
+                key(KeyCode::Char(symbol), plain)
+            );
+        }
+        assert_eq!(parse("\x1BOy"), key(KeyCode::PageUp, plain));
+
+        for incomplete in ["\x1BO", "\x1BO5", "\x1BO1;", "\x1BO1;5"] {
+            assert_eq!(parse_event(incomplete.as_bytes(), false).unwrap(), None);
+        }
+        for foreign in ["\x1BOz", "\x1BO6A", "\x1BO1;6A", "\x1BO2z"] {
+            assert!(
+                parse_event(foreign.as_bytes(), false).is_err(),
+                "{foreign:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_esc_key() {

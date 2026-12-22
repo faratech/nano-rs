@@ -24,6 +24,7 @@ mod inner {
     use sha2::{Digest, Sha256};
     use std::fs::{self, File};
     use std::io::{self, BufRead, BufReader, Read, Write as IoWrite};
+    use std::path::{Path, PathBuf};
     use std::time::SystemTime;
 
     const SEARCH_HISTORY: &str = "search_history";
@@ -49,6 +50,39 @@ mod inner {
         /// A list of recently opened files with their last cursor position.
         static POSITIONS_REGISTER: std::cell::RefCell<Vec<PositionRecord>> =
             std::cell::RefCell::new(Vec::new());
+    }
+
+    /// Report a problem: on the status bar when the editor is running, and
+    /// otherwise like a problem with a startup file.
+    fn report_problem(message: &str) {
+        if crate::winio::terminal_is_active() {
+            crate::winio::statusline(MessageType::Mild, message);
+        } else {
+            crate::rcfile::jot_error(message);
+        }
+    }
+
+    /// Create a directory that only the user may access.
+    fn create_private_dir(path: &str) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+
+    /// The bytes that stand for a path in the positions register.
+    fn bytes_of_path(path: &Path) -> Vec<u8> {
+        #[cfg(unix)]
+        return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+        #[cfg(not(unix))]
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+
+    fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+        #[cfg(unix)]
+        return PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+        #[cfg(not(unix))]
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
     }
 
     const MAX_POSITION_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -148,7 +182,7 @@ mod inner {
     #[derive(Debug, Clone)]
     pub struct PositionRecord {
         /// The full path plus name of the file.
-        pub filename: String,
+        pub filename: PathBuf,
         /// The line where the cursor was when the file was closed.
         pub linenumber: isize,
         /// The column where the cursor was.
@@ -396,6 +430,7 @@ mod inner {
     /* C: bool have_statedir(void) */
     /// Check whether we have or could make a directory for history files.
     pub fn have_statedir() -> bool {
+        crate::utils::get_homedir();
         let homedir_opt: Option<String> = STATE.with(|s| s.borrow().homedir.clone());
 
         // First try ~/.nano/
@@ -434,25 +469,25 @@ mod inner {
                 // Try to create the directory (and parents if needed).
                 if xdg_data_dir.is_none() {
                     if let Some(ref homedir) = homedir_opt {
-                        let _ = fs::create_dir(format!("{}/.local", homedir));
-                        let _ = fs::create_dir(format!("{}/.local/share", homedir));
+                        let _ = create_private_dir(&format!("{}/.local", homedir));
+                        let _ = create_private_dir(&format!("{}/.local/share", homedir));
                     }
                 }
-                if let Err(e) = fs::create_dir(&statedir) {
-                    eprintln!(
+                if let Err(e) = create_private_dir(&statedir) {
+                    report_problem(&format!(
                         "Unable to create directory {}: {}\n\
                      It is required for saving/loading search history or cursor positions.",
                         statedir, e
-                    );
+                    ));
                     return false;
                 }
             }
             Ok(meta) if !meta.is_dir() => {
-                eprintln!(
+                report_problem(&format!(
                     "Path {} is not a directory and needs to be.\n\
                  Nano will be unable to load or save search history or cursor positions.",
                     statedir
-                );
+                ));
                 return false;
             }
             _ => {}
@@ -510,7 +545,7 @@ mod inner {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
-                eprintln!("Error reading {}: {}", historyname, e);
+                report_problem(&format!("Error reading {}: {}", historyname, e));
                 UNSET!(HISTORYLOG);
                 return;
             }
@@ -592,7 +627,7 @@ mod inner {
         let mut file = match File::create(&historyname) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("Error writing {}: {}", historyname, e);
+                report_problem(&format!("Error writing {}: {}", historyname, e));
                 return;
             }
         };
@@ -602,7 +637,10 @@ mod inner {
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(e) = fs::set_permissions(&historyname, fs::Permissions::from_mode(0o600)) {
-                eprintln!("Cannot limit permissions on {}: {}", historyname, e);
+                report_problem(&format!(
+                    "Cannot limit permissions on {}: {}",
+                    historyname, e
+                ));
             }
         }
 
@@ -634,7 +672,7 @@ mod inner {
         }
 
         if !ok {
-            eprintln!("Error writing {}", historyname);
+            report_problem(&format!("Error writing {}", historyname));
         }
     }
 
@@ -752,19 +790,18 @@ mod inner {
         let mut path_and_place = buf[path_start..].to_vec();
         recode_nul_to_lf(&mut path_and_place);
 
-        let pap_str = String::from_utf8_lossy(&path_and_place).into_owned();
-
         // The format is: "<filename> <lineno> <colno>".
-        let col_space = pap_str.rfind(' ')?;
-        let line_space = pap_str[..col_space].rfind(' ')?;
-
-        let filename = pap_str[..line_space].to_string();
-        if filename.is_empty() {
+        let col_space = path_and_place.iter().rposition(|&byte| byte == b' ')?;
+        let line_space = path_and_place[..col_space]
+            .iter()
+            .rposition(|&byte| byte == b' ')?;
+        if line_space == 0 {
             return None;
         }
-
-        let linenumber: isize = pap_str[line_space + 1..col_space].trim().parse().ok()?;
-        let columnnumber: isize = pap_str[col_space + 1..].trim().parse().ok()?;
+        let number = |bytes: &[u8]| std::str::from_utf8(bytes).ok()?.trim().parse().ok();
+        let filename = path_from_bytes(&path_and_place[..line_space]);
+        let linenumber: isize = number(&path_and_place[line_space + 1..col_space])?;
+        let columnnumber: isize = number(&path_and_place[col_space + 1..])?;
 
         let anchors = anchors_bytes.map(|ab| String::from_utf8_lossy(&ab).into_owned());
 
@@ -797,7 +834,7 @@ mod inner {
                 return;
             }
             Err(e) => {
-                eprintln!("Error reading {}: {}", regname, e);
+                report_problem(&format!("Error reading {}: {}", regname, e));
                 UNSET!(POSITIONLOG);
                 return;
             }
@@ -832,12 +869,10 @@ mod inner {
                 }
             }
 
-            let path_and_place = format!(
-                "{} {} {}\n",
-                item.filename, item.linenumber, item.columnnumber
-            );
             let start = bytes.len();
-            bytes.extend_from_slice(path_and_place.as_bytes());
+            bytes.extend_from_slice(&bytes_of_path(&item.filename));
+            let place = format!(" {} {}\n", item.linenumber, item.columnnumber);
+            bytes.extend_from_slice(place.as_bytes());
             let length = recode_lf_to_nul(&mut bytes[start..]);
             if length > 0 {
                 bytes[start + length - 1] = b'\n';
@@ -847,7 +882,7 @@ mod inner {
         let mut file = match File::create(&regname) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("Error writing {}: {}", regname, e);
+                report_problem(&format!("Error writing {}: {}", regname, e));
                 return;
             }
         };
@@ -857,12 +892,12 @@ mod inner {
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                eprintln!("Cannot limit permissions on {}: {}", regname, e);
+                report_problem(&format!("Cannot limit permissions on {}: {}", regname, e));
             }
         }
 
         if let Err(error) = file.write_all(&bytes).and_then(|()| file.flush()) {
-            eprintln!("Error writing {}: {}", regname, error);
+            report_problem(&format!("Error writing {}: {}", regname, error));
             return;
         }
 
@@ -915,14 +950,9 @@ mod inner {
     /// Update the recorded last file positions with the current position in the
     /// current buffer.  If no existing entry is found, add a new one at the top.
     pub fn update_positions_register() {
-        let filename_opt: Option<String> =
-            STATE.with(|s| s.borrow().openfile.as_ref().map(|f| f.filename.clone()));
-        let fullpath_opt: Option<String> = filename_opt
-            .as_deref()
-            .and_then(|name| crate::files::get_full_path(name));
-        let fullpath = match fullpath_opt {
-            Some(p) => p,
-            None => return,
+        let fullname = STATE.with(|s| s.borrow().openfile.as_ref()?.fullname.clone());
+        let Some(fullname) = fullname else {
+            return;
         };
 
         reload_positions_if_needed();
@@ -943,11 +973,11 @@ mod inner {
             let mut records = pr.borrow_mut();
 
             // Remove any existing entry for this file.
-            records.retain(|r| r.filename != fullpath);
+            records.retain(|r| r.filename != fullname);
 
             // Insert a new record at the front.
             let new_record = PositionRecord {
-                filename: fullpath,
+                filename: fullname,
                 linenumber,
                 columnnumber,
                 anchors: if anchors.is_empty() {
@@ -970,20 +1000,15 @@ mod inner {
     /// Check whether the current filename matches an entry in the list of
     /// recorded positions.  If yes, restore the relevant cursor position.
     pub fn restore_cursor_position_if_any() {
-        let filename_opt: Option<String> =
-            STATE.with(|s| s.borrow().openfile.as_ref().map(|f| f.filename.clone()));
-        let fullpath_opt: Option<String> = filename_opt
-            .as_deref()
-            .and_then(|name| crate::files::get_full_path(name));
-        let fullpath = match fullpath_opt {
-            Some(p) => p,
-            None => return,
+        let fullname = STATE.with(|s| s.borrow().openfile.as_ref()?.fullname.clone());
+        let Some(fullname) = fullname else {
+            return;
         };
 
         reload_positions_if_needed();
 
         let record_opt = POSITIONS_REGISTER
-            .with(|pr| pr.borrow().iter().find(|r| r.filename == fullpath).cloned());
+            .with(|pr| pr.borrow().iter().find(|r| r.filename == fullname).cloned());
 
         if let Some(record) = record_opt {
             if let Some(ref anchors) = record.anchors {
@@ -1050,7 +1075,7 @@ mod inner {
                 parse_position_record(b"12 34 /tmp/file name.txt 9 17").expect("position record");
 
             assert_eq!(record.anchors.as_deref(), Some("12 34 "));
-            assert_eq!(record.filename, "/tmp/file name.txt");
+            assert_eq!(record.filename, Path::new("/tmp/file name.txt"));
             assert_eq!(record.linenumber, 9);
             assert_eq!(record.columnnumber, 17);
         }
@@ -1061,7 +1086,7 @@ mod inner {
                 .expect("position record");
 
             assert_eq!(record.anchors.as_deref(), Some("7 "));
-            assert_eq!(record.filename, r"C:\Users\me\file name.txt");
+            assert_eq!(record.filename, Path::new(r"C:\Users\me\file name.txt"));
             assert_eq!(record.linenumber, 23);
             assert_eq!(record.columnnumber, 5);
         }
@@ -1072,9 +1097,17 @@ mod inner {
                 parse_position_record(br"\\server\share\file.txt 3 4").expect("position record");
 
             assert_eq!(record.anchors, None);
-            assert_eq!(record.filename, r"\\server\share\file.txt");
+            assert_eq!(record.filename, Path::new(r"\\server\share\file.txt"));
             assert_eq!(record.linenumber, 3);
             assert_eq!(record.columnnumber, 4);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_name_that_is_not_utf8_stays_intact() {
+            let record = parse_position_record(b"/tmp/caf\xE9 3 4").expect("position record");
+
+            assert_eq!(bytes_of_path(&record.filename), b"/tmp/caf\xE9");
         }
 
         #[test]

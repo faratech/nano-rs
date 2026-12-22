@@ -809,121 +809,67 @@ pub fn to_next_block() {
     });
 }
 
+/// The line and the byte index that the cursor is at.
+fn cursor_position() -> (LinePtr, usize) {
+    with_state(|s| {
+        let of = s.openfile.as_ref().expect("an open buffer");
+        (of.current.clone().expect("a current line"), of.current_x)
+    })
+}
+
+fn set_cursor_position(line: LinePtr, x: usize) {
+    with_state_mut(|s| {
+        if let Some(ref mut of) = s.openfile {
+            of.current = Some(line);
+            of.current_x = x;
+        }
+    });
+}
+
 /* C: void do_prev_word(void)
  * Move to the previous word. */
 pub fn do_prev_word() {
     let punctuation_as_letters = ISSET!(WORD_BOUNDS);
     let mut seen_a_word = false;
-    let mut step_forward = false;
+    let (mut line, mut x) = cursor_position();
 
     // Move backward until we pass over the start of a word.
     loop {
-        let current_x = with_state(|s| s.openfile.as_ref().map(|of| of.current_x).unwrap_or(0));
-
         // If at the head of a line, move to the end of the preceding one.
-        if current_x == 0 {
-            let has_prev = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| of.current.as_ref())
-                    .and_then(|lp| lp.borrow().prev.as_ref()?.upgrade())
-                    .is_some()
-            });
-            if !has_prev {
+        if x == 0 {
+            let Some(previous) = line.borrow().prev.as_ref().and_then(|prev| prev.upgrade()) else {
                 break;
-            }
-            let prev_lp = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| of.current.as_ref())
-                    .and_then(|lp| lp.borrow().prev.as_ref()?.upgrade())
-            });
-            let prev_len = prev_lp
-                .as_ref()
-                .map(|lp| lp.borrow().data.len())
-                .unwrap_or(0);
-            with_state_mut(|s| {
-                if let Some(ref mut of) = s.openfile {
-                    of.current = prev_lp;
-                    of.current_x = prev_len;
-                }
-            });
+            };
+            line = previous;
+            x = line.borrow().data.len();
         }
+
+        let node = line.borrow();
 
         // Step back one character.
-        let (data, cur_x) = with_state(|s| {
-            let of = s.openfile.as_ref().expect("an open buffer");
-            (
-                of.current
-                    .as_ref()
-                    .expect("a current line")
-                    .borrow()
-                    .data
-                    .clone(),
-                of.current_x,
-            )
-        });
-        let new_x = step_left(&data, cur_x);
-        with_state_mut(|s| {
-            if let Some(ref mut of) = s.openfile {
-                of.current_x = new_x;
-            }
-        });
+        x = step_left(&node.data, x);
 
-        let (data2, cur_x2) = with_state(|s| {
-            let of = s.openfile.as_ref().expect("an open buffer");
-            (
-                of.current
-                    .as_ref()
-                    .expect("a current line")
-                    .borrow()
-                    .data
-                    .clone(),
-                of.current_x,
-            )
-        });
-
-        if is_word_char(&data2[cur_x2..], punctuation_as_letters) {
+        if is_word_char(&node.data[x..], punctuation_as_letters) {
             seen_a_word = true;
             // If at the head of a line now, this surely is a word start.
-            if cur_x2 == 0 {
+            if x == 0 {
                 break;
             }
-        } else {
-            #[cfg(feature = "utf8")]
-            if is_zerowidth(&data2[cur_x2..]) {
-                // Zero-width character: skip.
-                continue;
-            }
-            if seen_a_word {
-                // This is space now: we've overshot the start of the word.
-                step_forward = true;
-                break;
-            }
+            continue;
+        }
+        #[cfg(feature = "utf8")]
+        if is_zerowidth(&node.data[x..]) {
+            continue;
+        }
+        if seen_a_word {
+            // This is space now: we've overshot the start of the word.
+            // Move one character forward again to sit on the start of the word.
+            x = step_right(&node.data, x);
+            break;
         }
     }
 
-    if step_forward {
-        // Move one character forward again to sit on the start of the word.
-        let (data, cur_x) = with_state(|s| {
-            let of = s.openfile.as_ref().expect("an open buffer");
-            (
-                of.current
-                    .as_ref()
-                    .expect("a current line")
-                    .borrow()
-                    .data
-                    .clone(),
-                of.current_x,
-            )
-        });
-        let new_x = step_right(&data, cur_x);
-        with_state_mut(|s| {
-            if let Some(ref mut of) = s.openfile {
-                of.current_x = new_x;
-            }
-        });
-    }
+    set_cursor_position(line, x);
 }
 
 /* C: bool do_next_word(bool after_ends)
@@ -931,123 +877,62 @@ pub fn do_prev_word() {
  * instead of at their beginnings.  Return TRUE if we started on a word. */
 pub fn do_next_word(after_ends: bool) -> bool {
     let punctuation_as_letters = ISSET!(WORD_BOUNDS);
-    let (data0, cur_x0) = with_state(|s| {
-        let of = s.openfile.as_ref().expect("an open buffer");
-        (
-            of.current
-                .as_ref()
-                .expect("a current line")
-                .borrow()
-                .data
-                .clone(),
-            of.current_x,
-        )
-    });
-    let started_on_word = is_word_char(&data0[cur_x0..], punctuation_as_letters);
+    let (mut line, mut x) = cursor_position();
+    let started_on_word = is_word_char(&line.borrow().data[x..], punctuation_as_letters);
     let mut seen_space = !started_on_word;
     #[cfg(not(feature = "tiny"))]
     let mut seen_word = started_on_word;
 
     // Move forward until we reach the start of a word.
     loop {
-        let (data, cur_x) = with_state(|s| {
-            let of = s.openfile.as_ref().expect("an open buffer");
-            (
-                of.current
-                    .as_ref()
-                    .expect("a current line")
-                    .borrow()
-                    .data
-                    .clone(),
-                of.current_x,
-            )
-        });
-
         // If at the end of a line, move to the beginning of the next one.
-        if data.as_bytes().get(cur_x).copied() == Some(0) || cur_x >= data.len() {
+        if x >= line.borrow().data.len() {
             // When at end of file, stop.
-            let has_next = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| of.current.as_ref())
-                    .map(|lp| lp.borrow().next.is_some())
-                    .unwrap_or(false)
-            });
-            if !has_next {
+            let Some(next) = line.borrow().next.clone() else {
                 break;
-            }
-            let next_lp = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|of| of.current.as_ref())
-                    .and_then(|lp| lp.borrow().next.clone())
-            });
-            with_state_mut(|s| {
-                if let Some(ref mut of) = s.openfile {
-                    of.current = next_lp;
-                    of.current_x = 0;
-                }
-            });
+            };
+            line = next;
+            x = 0;
             seen_space = true;
         } else {
             // Step forward one character.
-            let new_x = step_right(&data, cur_x);
-            with_state_mut(|s| {
-                if let Some(ref mut of) = s.openfile {
-                    of.current_x = new_x;
-                }
-            });
+            x = step_right(&line.borrow().data, x);
         }
 
-        let (data2, cur_x2) = with_state(|s| {
-            let of = s.openfile.as_ref().expect("an open buffer");
-            (
-                of.current
-                    .as_ref()
-                    .expect("a current line")
-                    .borrow()
-                    .data
-                    .clone(),
-                of.current_x,
-            )
-        });
+        let node = line.borrow();
 
         #[cfg(not(feature = "tiny"))]
-        {
-            if after_ends {
-                // If this is a word character, continue; else it's a separator,
-                // and if we've already seen a word, then it's a word end.
-                if is_word_char(&data2[cur_x2..], punctuation_as_letters) {
-                    seen_word = true;
-                } else {
-                    #[cfg(feature = "utf8")]
-                    if is_zerowidth(&data2[cur_x2..]) {
-                        continue;
-                    }
-                    if seen_word {
-                        break;
-                    }
-                }
+        if after_ends {
+            // If this is a word character, continue; else it's a separator,
+            // and if we've already seen a word, then it's a word end.
+            if is_word_char(&node.data[x..], punctuation_as_letters) {
+                seen_word = true;
                 continue;
             }
-        }
-
-        // Not after_ends path:
-        {
             #[cfg(feature = "utf8")]
-            if is_zerowidth(&data2[cur_x2..]) {
+            if is_zerowidth(&node.data[x..]) {
                 continue;
             }
-            // If this is not a word character, then it's a separator;
-            // else if we've already seen a separator, then it's a word start.
-            if !is_word_char(&data2[cur_x2..], punctuation_as_letters) {
-                seen_space = true;
-            } else if seen_space {
+            if seen_word {
                 break;
             }
+            continue;
+        }
+
+        #[cfg(feature = "utf8")]
+        if is_zerowidth(&node.data[x..]) {
+            continue;
+        }
+        // If this is not a word character, then it's a separator;
+        // else if we've already seen a separator, then it's a word start.
+        if !is_word_char(&node.data[x..], punctuation_as_letters) {
+            seen_space = true;
+        } else if seen_space {
+            break;
         }
     }
 
+    set_cursor_position(line, x);
     started_on_word
 }
 

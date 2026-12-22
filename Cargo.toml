@@ -1,6 +1,6 @@
 [package]
 name = "nano"
-version = "0.0.18"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 
@@ -10,9 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.29"
-cap-std = "4.0.2"
-regex = { version = "1.13", default-features = false, features = ["std", "unicode"] }
-libc = "0.2"
+cap-std = { version = "4.0.3", optional = true }
+regex = { version = "1.13", default-features = false, features = ["std", "unicode", "perf-dfa"] }
 unicode-width = "0.2"
 magic = { version = "0.17.0", optional = true }
 tempfile = "3"
@@ -46,12 +45,15 @@ tabcomp      = []
 wordcomp     = []
 comment      = []
 libmagic     = ["dep:magic"]
-operatingdir = []
+operatingdir = ["dep:cap-std"]
 extra        = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Windows-only: native GitHub-release self-updater (src/installer.rs).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
@@ -71,8 +73,8 @@ proptest = "1"
 crossterm = { path = "vendor/crossterm-0.29.0" }
 
 # Size-tuned release build. opt-level="z" + panic="abort" trade run speed and
-# unwinding for a much smaller binary; crash-time emergency save uses SIGSEGV/
-# SIGABRT handlers (nano.rs), so abort-on-panic stays compatible.
+# unwinding for a much smaller binary; the panic hook (winio.rs) saves modified
+# buffers before the abort, so abort-on-panic stays compatible.
 [profile.release]
 opt-level = "z"
 lto = true
@@ -81,9 +83,8 @@ panic = "abort"
 strip = true
 
 # Speed-tuned build: `cargo build --profile perf` (binary in target/perf/nano).
-# Same LTO/strip as release but opt-level=3 for run speed instead of size. This
-# build is measurably faster than upstream C nano on the file-load path (~8%
-# generic, ~13% with RUSTFLAGS="-Ctarget-cpu=native"); see scripts/build-fast.sh.
+# Same LTO/strip as release but opt-level=3 for run speed instead of size: some
+# 10% faster at loading a file, and 30% larger; see scripts/build-fast.sh.
 [profile.perf]
 inherits = "release"
 opt-level = 3

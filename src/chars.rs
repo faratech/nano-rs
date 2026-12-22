@@ -89,17 +89,18 @@ pub fn is_blank_char<T: AsRef<[u8]> + ?Sized>(c: &T) -> bool {
     }
     // Multi-byte path: decode the first char and test Unicode blank category.
     match mbtowide(c).ok().map(|pair| pair.0) {
-        // iswblank matches horizontal whitespace (space / tab and Unicode equivalents)
+        // iswblank matches horizontal whitespace, except the no-break spaces:
+        // a line must not be wrapped at those.
         Some(ch) => {
             matches!(
                 ch,
                 '\u{0009}' // CHARACTER TABULATION
                 | '\u{0020}' // SPACE
-                | '\u{00A0}' // NO-BREAK SPACE
                 | '\u{1680}' // OGHAM SPACE MARK
                 | '\u{2000}'
-                    ..='\u{200A}' // various typographic spaces
-                | '\u{202F}' // NARROW NO-BREAK SPACE
+                    ..='\u{2006}' // various typographic spaces
+                | '\u{2008}'
+                    ..='\u{200A}' // more of them, without FIGURE SPACE
                 | '\u{205F}' // MEDIUM MATHEMATICAL SPACE
                 | '\u{3000}' // IDEOGRAPHIC SPACE
             )
@@ -206,19 +207,17 @@ pub fn is_word_char<T: AsRef<[u8]> + ?Sized>(c: &T, allow_punct: bool) -> bool {
     }
 
     // Check user-defined word_chars list
-    let word_chars = STATE.with(|s| s.borrow().word_chars.clone());
-    if let Some(ref wc) = word_chars {
-        if !wc.is_empty() {
+    STATE.with(|s| match s.borrow().word_chars {
+        Some(ref wc) if !wc.is_empty() => {
             // Match a complete character.  A raw malformed continuation byte
             // must not match the same byte inside a valid UTF-8 scalar from
             // the configured word-character list.
             let ch_len = char_length(c).min(bytes.len());
             let symbol = &bytes[..ch_len];
-            return mbstrchr(wc, &symbol).is_some();
+            mbstrchr(wc, &symbol).is_some()
         }
-    }
-
-    false
+        _ => false,
+    })
 }
 
 // ── Control-character representation ─────────────────────────────────────────
@@ -460,8 +459,8 @@ pub fn mbstrlen<T: AsRef<[u8]> + ?Sized>(s: &T) -> usize {
         Some(p) => p,
         None => bytes.len(),
     };
-    if !using_utf8() {
-        // Single-byte locale: exactly one character per byte.
+    if !using_utf8() || bytes[..end].is_ascii() {
+        // In a single-byte locale, and in plain ASCII, each byte is a character.
         return end;
     }
     let mut count = 0;
@@ -549,6 +548,19 @@ pub fn advance_over<T: AsRef<[u8]> + ?Sized>(s: &T, column: &mut usize) -> usize
 }
 
 // ── Stepping through a multibyte string ──────────────────────────────────────
+
+/// Return how many of the first `limit` bytes of the given text form an unbroken
+/// run of printable ASCII.  Each of those is one character and one column in any
+/// locale, so that long lines can be measured without decoding each character.
+pub fn printable_run(bytes: &[u8], limit: usize) -> usize {
+    let limit = limit.min(bytes.len());
+    let mut length = 0;
+    // A plain loop, as this must be fast also when optimizing for size.
+    while length < limit && bytes[length].wrapping_sub(b' ') <= b'~' - b' ' {
+        length += 1;
+    }
+    length
+}
 
 /* C: size_t step_left(const char *buf, size_t pos)
  * Return the byte index of the start of the multibyte character immediately
@@ -1023,6 +1035,19 @@ mod byte_semantics_tests {
         let result = test();
         drop(restore);
         result
+    }
+
+    #[test]
+    fn no_break_spaces_are_not_blanks() {
+        let was_using_utf8 = using_utf8();
+        remember_utf8(true);
+        for space in ["\u{A0}", "\u{2007}", "\u{202F}"] {
+            assert!(!is_blank_char(space), "{space:?}");
+        }
+        for space in [" ", "\t", "\u{2003}", "\u{2008}", "\u{3000}"] {
+            assert!(is_blank_char(space), "{space:?}");
+        }
+        remember_utf8(was_using_utf8);
     }
 
     #[test]

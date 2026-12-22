@@ -1465,25 +1465,27 @@ fn wideness(s: &str, pos: usize) -> usize {
 /// C: size_t actual_x(const char *str, size_t column) — byte offset for column.
 #[inline]
 fn actual_x(s: &str, column: usize) -> usize {
-    crate::utils::actual_x(s, column)
+    crate::winio::actual_x_of_str(s, column)
 }
 
 /// C: size_t step_left(const char *s, size_t pos) — byte offset one char left.
 #[inline]
 fn step_left(s: &str, pos: usize) -> usize {
-    crate::chars::step_left(s, pos)
+    // The answer is a String also when nano is not in UTF-8 mode, where
+    // chars::step_left() moves by single bytes.
+    s.floor_char_boundary(crate::chars::step_left(s, pos))
 }
 
 /// C: size_t step_right(const char *s, size_t pos) — byte offset one char right.
 #[inline]
 fn step_right(s: &str, pos: usize) -> usize {
-    crate::chars::step_right(s, pos)
+    s.ceil_char_boundary(crate::chars::step_right(s, pos))
 }
 
 /// C: size_t char_length(const char *s) — byte length of the char at s.
 #[inline]
 fn char_length(s: &str) -> usize {
-    crate::chars::char_length(s)
+    step_right(s, 0)
 }
 
 /// C: bool is_word_char(const char *s, bool allow_punct).
@@ -1540,6 +1542,16 @@ mod tests {
         assert!(!shown.chars().any(char::is_control), "{shown:?}");
         assert!(shown.starts_with("File .x.swp is being edited by ^[]0;pwned^Gmallory"));
         assert!(shown.ends_with("open anyway?"));
+    }
+
+    #[test]
+    fn stepping_through_an_answer_never_splits_a_character() {
+        let was_using_utf8 = crate::chars::using_utf8();
+        crate::chars::remember_utf8(false);
+        assert_eq!(step_right("aéb", 1), 3);
+        assert_eq!(step_left("aéb", 3), 1);
+        assert_eq!(char_length("éb"), 2);
+        crate::chars::remember_utf8(was_using_utf8);
     }
 
     #[test]

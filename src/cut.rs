@@ -12,6 +12,7 @@ use crate::definitions::*;
 use crate::global::{state, state_mut, with_state, with_state_mut};
 #[cfg(not(feature = "tiny"))]
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // Forward stubs for functions not yet ported to Rust.
@@ -594,6 +595,9 @@ pub fn do_delete() {
 // ---------------------------------------------------------------------------
 /* C: void do_backspace(void) */
 pub fn do_backspace() {
+    static GIVE_A_HINT: AtomicBool = AtomicBool::new(true);
+    let give_a_hint = GIVE_A_HINT.swap(false, Ordering::Relaxed);
+
     #[cfg(not(feature = "tiny"))]
     {
         let should_zap = with_state(|s| {
@@ -643,6 +647,8 @@ pub fn do_backspace() {
         if !is_filetop {
             do_left();
             expunge(UndoType::Back);
+        } else if give_a_hint && !with_state(|s| s.flag_isset(NO_HELP)) {
+            crate::winio::statusbar(crate::tr!("^F = Ctrl+F    M-F = Alt+F"));
         }
     }
 }
@@ -1938,8 +1944,9 @@ pub fn copy_text() {
         });
     } else if sans_newline {
         // Replace cutbottom with addition (no trailing sentinel).
-        with_state_mut(|s| {
-            if let Some(ref cb) = s.cutbottom.clone() {
+        let replaced = with_state_mut(|s| {
+            let old_bottom = s.cutbottom.replace(addition.clone());
+            if let Some(ref cb) = old_bottom {
                 let prev_weak = cb.borrow().prev.clone();
                 addition.borrow_mut().prev = prev_weak.clone();
                 if let Some(ref pw) = prev_weak {
@@ -1949,10 +1956,13 @@ pub fn copy_text() {
                 } else {
                     s.cutbuffer = Some(addition.clone());
                 }
-                delete_node(cb.clone());
             }
-            s.cutbottom = Some(addition.clone());
+            old_bottom
         });
+        // delete_node() borrows the global state itself.
+        if let Some(node) = replaced {
+            delete_node(node);
+        }
     } else if state().flag_isset(CUT_FROM_CURSOR) {
         // Append addition after cutbottom (no sentinel manipulation).
         with_state_mut(|s| {
