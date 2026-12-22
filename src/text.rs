@@ -3561,6 +3561,9 @@ pub fn justify_text(whole_buffer: bool) {
                 }
             }
 
+            // Keep as much of the marked region onscreen as possible.
+            state_mut().focusing = false;
+
             // C never touches line anchors while a mark is set; the port
             // used to wipe current's anchor here unconditionally (#64).
             add_undo(UndoType::Paste, None);
@@ -5883,6 +5886,24 @@ mod tests {
         assert_eq!(active_line.borrow().data, "hello");
         assert_eq!(state().buffer_ring.len(), 1);
         assert_eq!(state().openfile.as_ref().unwrap().current_x, 5);
+    }
+
+    #[cfg(all(feature = "justify", not(feature = "tiny")))]
+    #[test]
+    fn justifying_a_selection_does_not_center_the_cursor() {
+        let line = install_buffer("some  words", 11);
+        with_state_mut(|s| {
+            let buffer = s.openfile.as_mut().unwrap();
+            buffer.mark = Some(line.clone());
+            buffer.mark_x = 0;
+            s.focusing = true;
+            s.wrap_at = 72;
+        });
+
+        justify_text(false);
+
+        assert_eq!(line.borrow().data.as_bytes(), b"some words");
+        assert!(!state().focusing);
     }
 
     #[cfg(all(feature = "justify", not(feature = "tiny")))]
