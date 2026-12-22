@@ -2959,6 +2959,18 @@ fn append_pipe_text(output: &mut Vec<u8>, text: &[u8]) {
     );
 }
 
+/// What to put between the lines that a command gets to read.  Many programs on
+/// Windows find the end of a line only when there is a CR, so there the text goes
+/// out the way it would be saved.
+#[cfg(not(feature = "tiny"))]
+fn piped_line_separator(format: FormatType) -> &'static [u8] {
+    if cfg!(windows) {
+        separator_for_format(format)
+    } else {
+        b"\n"
+    }
+}
+
 /// Append the region between (top, top_x) and (bottom, bottom_x) to the
 /// piped input, recoding embedded newlines like the line walker does.
 #[cfg(not(feature = "tiny"))]
@@ -2968,6 +2980,7 @@ fn append_marked_region(
     top_x: usize,
     bottom: &LinePtr,
     bottom_x: usize,
+    separator: &[u8],
 ) {
     let mut line = Some(top.clone());
     while let Some(node) = line {
@@ -2985,14 +2998,14 @@ fn append_marked_region(
         if is_bottom {
             break;
         }
-        output.push(b'\n');
+        output.extend_from_slice(separator);
         line = next;
     }
 }
 
 /// Append the whole buffer (up to the final magic line) to the piped input.
 #[cfg(not(feature = "tiny"))]
-fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr) {
+fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr, separator: &[u8]) {
     let mut line = Some(filetop.clone());
     while let Some(node) = line {
         let (data, next) = {
@@ -3004,7 +3017,7 @@ fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr) {
         }
         append_pipe_text(output, &data);
         if next.is_some() {
-            output.push(b'\n');
+            output.extend_from_slice(separator);
         }
         line = next;
     }
@@ -3045,9 +3058,10 @@ fn command_input_snapshot() -> Vec<u8> {
                 prev.current.clone(),
                 prev.current_x,
                 prev.filetop.clone(),
+                piped_line_separator(prev.fmt),
             ))
         });
-        let Some((mark, mark_x, current, current_x, filetop)) = source else {
+        let Some((mark, mark_x, current, current_x, filetop, separator)) = source else {
             return output;
         };
         let Some(filetop) = filetop else {
@@ -3055,25 +3069,27 @@ fn command_input_snapshot() -> Vec<u8> {
         };
 
         match mark {
-            None => append_whole_buffer(&mut output, &filetop),
+            None => append_whole_buffer(&mut output, &filetop, separator),
             Some(mark_line) => {
                 let Some(current) = current else {
                     return output;
                 };
                 let (top, top_x, bottom, bottom_x) =
                     order_positions((mark_line, mark_x), (current, current_x));
-                append_marked_region(&mut output, &top, top_x, &bottom, bottom_x);
+                append_marked_region(&mut output, &top, top_x, &bottom, bottom_x, separator);
             }
         }
         return output;
     }
 
-    let marked = with_state(|s| {
+    let (marked, format) = with_state(|s| {
         s.openfile
             .as_ref()
-            .and_then(|buffer| buffer.mark.as_ref())
-            .is_some()
+            .map_or((false, FormatType::Unspecified), |buffer| {
+                (buffer.mark.is_some(), buffer.fmt)
+            })
     });
+    let separator = piped_line_separator(format);
 
     if marked {
         let mut top = None;
@@ -3085,7 +3101,7 @@ fn command_input_snapshot() -> Vec<u8> {
             (Some(top), Some(bottom)) => (top, bottom),
             _ => return output,
         };
-        append_marked_region(&mut output, &top, top_x, &bottom, bottom_x);
+        append_marked_region(&mut output, &top, top_x, &bottom, bottom_x, separator);
         return output;
     }
 
@@ -3094,7 +3110,7 @@ fn command_input_snapshot() -> Vec<u8> {
             .as_ref()
             .and_then(|buffer| buffer.filetop.clone())
     }) {
-        append_whole_buffer(&mut output, &filetop);
+        append_whole_buffer(&mut output, &filetop, separator);
     }
     output
 }
@@ -3118,6 +3134,8 @@ struct CommandOutcome {
     input_was_sent: bool,
     /// Whether its output is in the buffer, and has to go when something failed.
     output_was_ingrafted: bool,
+    /// What a command that is not a filter said about its failure.
+    complaint: String,
 }
 
 /// Where a filter leaves its output.  The document gets replaced only after the
@@ -3159,7 +3177,7 @@ impl FilterStaging {
 }
 
 /// Try to extract an error message from the inserted output of a command.
-#[cfg(not(feature = "tiny"))]
+#[cfg(all(not(feature = "tiny"), unix))]
 fn complaint_in_buffer() -> String {
     with_state(|s| {
         s.openfile
@@ -3430,6 +3448,112 @@ fn run_command(
         succeeded: cmd_ok,
         input_was_sent: sender_ok,
         output_was_ingrafted,
+        complaint: if cmd_ok || filter_mode {
+            String::new()
+        } else {
+            complaint_in_buffer()
+        },
+    })
+}
+
+/// Pick the most telling line from the output of a command that failed: the last
+/// one.  But when cmd.exe does not know a command, it says so in two lines, and
+/// the second makes no sense on its own.
+#[cfg(all(not(feature = "tiny"), any(windows, test)))]
+fn complaint_in_output(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(last) = lines.last() else {
+        return "---".to_string();
+    };
+    match last.split_once(": ") {
+        Some((_, message)) => message.to_string(),
+        None if lines.len() == 2 => lines[0].to_string(),
+        None => last.to_string(),
+    }
+}
+
+/// The counterpart of the above for Windows, where there is no fork().  A thread
+/// feeds the command, and output goes into the buffer only when all went well.
+#[cfg(all(not(feature = "tiny"), windows))]
+fn run_command(
+    command: &str,
+    input: Option<Vec<u8>>,
+    staging: Option<&FilterStaging>,
+    capture_output: bool,
+) -> Option<CommandOutcome> {
+    use crate::winproc::{ConsoleSession, shell_command, spawn_in_job};
+
+    statusbar("Executing...");
+    let session = ConsoleSession::start(!capture_output);
+
+    let result = (|| {
+        let mut shell = shell_command(command)?;
+        let mut from_command = None;
+        if let Some(staging) = staging {
+            shell.stdout(staging.output.as_file().try_clone()?);
+            shell.stderr(staging.diagnostics.as_file().try_clone()?);
+        } else {
+            let (reader, writer) = io::pipe()?;
+            if capture_output {
+                shell.stdout(writer.try_clone()?);
+            }
+            shell.stderr(writer);
+            from_command = Some(reader);
+        }
+
+        let mut to_command = None;
+        if input.is_some() {
+            let (reader, writer) = io::pipe()?;
+            shell.stdin(reader);
+            to_command = Some(writer);
+        } else {
+            // The command must not take the keys that are meant for the editor.
+            shell.stdin(std::process::Stdio::null());
+        }
+
+        let mut child = spawn_in_job(&mut shell)?;
+        // Close our copies of the pipe ends that the command is using.
+        drop(shell);
+
+        let sender = input
+            .zip(to_command)
+            .map(|(text, mut tube)| std::thread::spawn(move || tube.write_all(&text).is_ok()));
+        let mut output = Vec::new();
+        if let Some(mut reader) = from_command {
+            reader.read_to_end(&mut output)?;
+        }
+        let succeeded = child.wait()?.success();
+        let input_was_sent = sender.is_none_or(|thread| thread.join().unwrap_or(false));
+        Ok::<_, io::Error>((succeeded, input_was_sent, output))
+    })();
+
+    let cancelled = session.was_cancelled();
+    drop(session);
+
+    let (succeeded, input_was_sent, output) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not run command: {}", error),
+            );
+            return None;
+        }
+    };
+    let all_went_well = succeeded && input_was_sent && !cancelled;
+    Some(CommandOutcome {
+        cancelled,
+        succeeded,
+        input_was_sent,
+        output_was_ingrafted: staging.is_none()
+            && all_went_well
+            && read_file_impl(io::Cursor::new(&output), false, "pipe", true),
+        complaint: complaint_in_output(&output),
     })
 }
 
@@ -3495,7 +3619,7 @@ pub fn execute_command(command: &str) {
     } else if !outcome.succeeded {
         let complaint = match staging.as_mut() {
             Some(staging) => staging.complaint(),
-            None => complaint_in_buffer(),
+            None => outcome.complaint,
         };
         statusline(MessageType::Alert, &format!("Error: {}", complaint));
     } else if !outcome.input_was_sent {
@@ -6119,7 +6243,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, not(feature = "tiny")))]
+    #[cfg(not(feature = "tiny"))]
     fn install_test_buffer(lines: &[&str]) -> Vec<crate::definitions::LinePtr> {
         use super::{make_new_buffer, make_new_node};
         use crate::global::{state, with_state_mut};
@@ -7294,7 +7418,60 @@ mod tests {
         assert!(!SHOULD_PIPE.load(Ordering::SeqCst));
     }
 
-    #[cfg(all(unix, not(feature = "tiny")))]
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn the_most_telling_line_of_a_failed_command_is_shown() {
+        use super::complaint_in_output;
+
+        for (output, expected) in [
+            ("", "---"),
+            ("\r\n", "---"),
+            ("File Not Found\r\n", "File Not Found"),
+            (
+                "'foo' is not recognized as an internal or external command,\r\n\
+                 operable program or batch file.\r\n",
+                "'foo' is not recognized as an internal or external command,",
+            ),
+            ("one\ntwo\nthe last one\n\n", "the last one"),
+            ("output\nfoo: No such file\n", "No such file"),
+        ] {
+            assert_eq!(complaint_in_output(output.as_bytes()), expected);
+        }
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn only_on_windows_a_command_gets_the_line_endings_of_the_file() {
+        use super::{FormatType, command_input_snapshot};
+        use crate::global::with_state_mut;
+
+        let nodes = install_test_buffer(&["alpha", "beta", ""]);
+        with_state_mut(|editor| {
+            editor.openfile.as_mut().unwrap().fmt = FormatType::DosFile;
+        });
+        let expected = if cfg!(windows) {
+            "alpha\r\nbeta\r\n"
+        } else {
+            "alpha\nbeta\n"
+        };
+        assert_eq!(command_input_snapshot(), expected.as_bytes());
+
+        with_state_mut(|editor| {
+            let buffer = editor.openfile.as_mut().unwrap();
+            buffer.mark = Some(nodes[0].clone());
+            buffer.mark_x = 2;
+            buffer.current = Some(nodes[1].clone());
+            buffer.current_x = 2;
+        });
+        let expected = if cfg!(windows) {
+            "pha\r\nbe"
+        } else {
+            "pha\nbe"
+        };
+        assert_eq!(command_input_snapshot(), expected.as_bytes());
+    }
+
+    #[cfg(not(feature = "tiny"))]
     #[test]
     fn command_snapshot_uses_marked_region_or_full_buffer() {
         use super::command_input_snapshot;
@@ -7313,7 +7490,7 @@ mod tests {
         assert_eq!(command_input_snapshot(), b"pha\nbe");
     }
 
-    #[cfg(all(unix, not(feature = "tiny"), feature = "multibuffer"))]
+    #[cfg(all(not(feature = "tiny"), feature = "multibuffer"))]
     #[test]
     fn multibuffer_pipe_takes_input_from_the_previous_buffer() {
         use super::{command_input_snapshot, make_new_buffer};

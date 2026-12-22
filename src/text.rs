@@ -3921,10 +3921,7 @@ pub fn construct_argument_list(command: &str, filename: &str) -> Vec<String> {
 }
 
 /* C: bool replace_buffer(const char *filename, undo_type action, const char *operation) */
-#[cfg(all(
-    unix,
-    any(not(feature = "tiny"), feature = "speller", feature = "formatter")
-))]
+#[cfg(any(not(feature = "tiny"), feature = "speller", feature = "formatter"))]
 pub fn replace_buffer(filename: &str, action: UndoType, operation: &str) -> bool {
     let replacement = match std::fs::read(filename) {
         Ok(bytes) => bytes,
@@ -3975,15 +3972,6 @@ pub fn replace_buffer(filename: &str, action: UndoType, operation: &str) -> bool
     add_undo(UndoType::CoupleEnd, Some(operation));
 
     true
-}
-
-/* Windows stub for replace_buffer */
-#[cfg(all(
-    not(unix),
-    any(not(feature = "tiny"), feature = "speller", feature = "formatter")
-))]
-pub fn replace_buffer(_filename: &str, _action: UndoType, _operation: &str) -> bool {
-    false // Not supported on Windows
 }
 
 /* C: void treat(char *tempfile_name, char *theprogram, bool spelling) */
