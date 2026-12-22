@@ -315,7 +315,7 @@ fn rename_into_directory_on_windows(
     let mut buffer = vec![0u64; length.div_ceil(std::mem::size_of::<u64>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = u8::from(true);
         (*info).RootDirectory = HANDLE(parent.as_raw_handle());
         (*info).FileNameLength = u32::try_from(name_bytes).map_err(io::Error::other)?;
         std::ptr::copy_nonoverlapping(

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.29"
-cap-std = "4.0.2"
+cap-std = "4.0.3"
 regex = { version = "1.13", default-features = false, features = ["std", "unicode"] }
 libc = "0.2"
 unicode-width = "0.2"
@@ -51,7 +51,7 @@ extra        = []
 
 # Windows-only: native GitHub-release self-updater (src/installer.rs).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
