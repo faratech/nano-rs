@@ -41,6 +41,7 @@ ehthumbs.db
 *.profraw
 *.profdata
 /coverage/
+/artifacts/
 
 # clippy and rustfmt
 .rustfmt.toml.bak
