@@ -117,6 +117,19 @@ def expect_shown(*texts: bytes) -> Callable[[Run], str | None]:
     return check
 
 
+def check_repainted_screen(run: Run) -> str | None:
+    """Check that nano, back from another program's screen, draws all of its own."""
+    parts = bytes(run.session.transcript).split(b"\x1b[?1049h")
+    if len(parts) != 3:
+        return f"entered the alternate screen {len(parts) - 1} times"
+    if b"Read 0 lines" in parts[1].split(b"\x1b[?1049l")[-1]:
+        return "drew a message on the screen of the shell"
+    for text in (b"GNU nano", b"one", b"Read 0 lines", b"^G"):
+        if text not in parts[2]:
+            return f"did not draw {text!r} again"
+    return None
+
+
 def tilde_name(target: Path) -> bytes:
     """Name the file by way of the home directory; for root, nano ignores $HOME."""
     home = Path("~root").expanduser() if os.geteuid() == 0 else target.parent.parent / "home"
@@ -222,6 +235,14 @@ def scenarios() -> list[Scenario]:
             others={"seen.txt": b"one\ntwo\n"},
             settle=0.5,
             common=False,
+        ),
+        Scenario(
+            "the-screen-is-complete-after-a-double-pipe",
+            b"one\n",
+            [b"\x14||cat >/dev/null\r"],
+            settle=0.5,
+            common=False,
+            check=check_repainted_screen,
         ),
         Scenario(
             "cancel-a-command",

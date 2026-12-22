@@ -2823,6 +2823,8 @@ impl CommandSession {
     fn resume_editor_terminal(&mut self) {
         if self.terminal_was_left {
             terminal_init();
+            // The alternate screen starts out empty.
+            crate::winio::titlebar(None);
             state_mut().refresh_needed = true;
             self.terminal_was_left = false;
         }
@@ -2839,10 +2841,7 @@ impl Drop for CommandSession {
         unsafe {
             libc::sigaction(libc::SIGINT, &self.old_sigint, std::ptr::null_mut());
         }
-        if self.terminal_was_left {
-            terminal_init();
-            state_mut().refresh_needed = true;
-        }
+        self.resume_editor_terminal();
         if let Some(settings) = self.old_termios.as_ref() {
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings);
@@ -3396,12 +3395,17 @@ fn run_command(
 
     // Ordinary execute commands insert their output.  Filters keep stdout
     // staged until the child and input-sender have both succeeded.
-    let output_was_ingrafted = if !filter_mode {
-        let stream = unsafe { File::from_raw_fd(from_read_fd) };
-        read_file_impl(stream, false, "pipe", true)
-    } else {
-        false
-    };
+    let mut output_was_ingrafted = false;
+    let mut held_back = Vec::new();
+    if !filter_mode {
+        let mut stream = unsafe { File::from_raw_fd(from_read_fd) };
+        if capture_output {
+            output_was_ingrafted = read_file_impl(stream, false, "pipe", true);
+        } else {
+            // The screen belongs to the command now, so report on this later.
+            let _ = stream.read_to_end(&mut held_back);
+        }
+    }
 
     // Wait for processes
     let (command_status, command_waited) = match wait_for_command(pid) {
@@ -3432,6 +3436,9 @@ fn run_command(
 
     session.resume_editor_terminal();
     drop(session);
+    if !capture_output {
+        output_was_ingrafted = read_file_impl(io::Cursor::new(held_back), false, "pipe", true);
+    }
 
     // Check exit status
     let cmd_ok =

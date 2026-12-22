@@ -154,6 +154,8 @@ impl Drop for ConsoleSession {
     fn drop(&mut self) {
         if self.terminal_was_left {
             crate::nano::terminal_init();
+            // The alternate screen starts out empty.
+            crate::winio::titlebar(None);
             crate::global::state_mut().refresh_needed = true;
         }
         unsafe {
