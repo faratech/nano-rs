@@ -127,10 +127,9 @@ jobs:
             --artifact-dir artifacts/pty-integrity
 
       - name: Run keystroke scenarios
-        run: |
-          python3 scripts/pty_scenarios.py \
-            --candidate ./target/release/nano \
-            --reference /usr/bin/nano
+        # Without a reference: the runner's nano is older than the version that
+        # the scenarios follow.  The broad PTY workflow compares with that one.
+        run: python3 scripts/pty_scenarios.py --candidate ./target/release/nano
 
       - name: Upload PTY failure artifacts
         if: always()

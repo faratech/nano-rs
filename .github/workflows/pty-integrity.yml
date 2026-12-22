@@ -76,6 +76,14 @@ jobs:
             --seed "$seed" \
             --artifact-dir artifacts/pty-integrity
 
+      - name: Run keystroke scenarios against the reference
+        env:
+          NANO_NO_UPDATE_CHECK: "1"
+        run: |
+          python3 scripts/pty_scenarios.py \
+            --candidate ./target/release/nano \
+            --reference "$RUNNER_TEMP/nano-ref/bin/nano"
+
       - name: Upload PTY failure artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
