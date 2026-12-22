@@ -252,7 +252,12 @@ fn typing_undoing_and_saving() {
 
 #[test]
 fn a_filter_replaces_the_buffer() {
-    check("b\na\n", &[EXECUTE, "|sort", ENTER], "a\nb\n");
+    // On some versions of Windows, sort.exe takes "b\na\n" for UTF-16.
+    check(
+        "second\nfirst\n",
+        &[EXECUTE, "|sort", ENTER],
+        "first\nsecond\n",
+    );
 }
 
 #[test]
@@ -300,12 +305,13 @@ fn output_of_a_command_is_inserted() {
 #[test]
 fn accented_text_survives_in_both_directions() {
     check("\r\n", &[EXECUTE, "echo café", ENTER], "café\r\n\r\n");
-    check("één\r\nah\r\n", &[EXECUTE, "|sort", ENTER], "ah\r\néén\r\n");
+    // Where sort.exe puts an accented letter depends on the version of Windows.
+    check("bé\r\naé\r\n", &[EXECUTE, "|sort", ENTER], "aé\r\nbé\r\n");
 }
 
 #[test]
 fn a_filter_can_fill_a_new_buffer() {
-    let editor = Setup::new("b\na\n").start();
+    let editor = Setup::new("second\nfirst\n").start();
     editor.press(&[
         EXECUTE,
         TO_NEW_BUFFER,
@@ -318,9 +324,13 @@ fn a_filter_can_fill_a_new_buffer() {
     editor.wait_for_text("sorted.txt");
     let sorted = editor.folder.path().join("sorted.txt");
     editor.wait_until("sorted.txt", || {
-        std::fs::read_to_string(&sorted).is_ok_and(|text| text.replace('\r', "") == "a\nb\n")
+        std::fs::read_to_string(&sorted)
+            .is_ok_and(|text| text.replace('\r', "") == "first\nsecond\n")
     });
-    assert_eq!(std::fs::read_to_string(editor.file()).unwrap(), "b\na\n");
+    assert_eq!(
+        std::fs::read_to_string(editor.file()).unwrap(),
+        "second\nfirst\n"
+    );
     editor.press(&[EXIT]);
     editor.quit();
 }

@@ -5623,6 +5623,7 @@ mod tests {
 
     #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn quotes_keep_the_parts_of_a_windows_command_together() {
         use super::split_windows_command;
 
