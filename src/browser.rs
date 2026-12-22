@@ -157,13 +157,18 @@ pub fn browser_refresh() {
 
     let start_index = selected - selected % (usable_rows * piles);
 
-    let filelist_snapshot: Vec<String> = FILELIST.with(|fl| fl.borrow().clone());
+    // The names that fit on the screen.
+    let shown: Vec<String> = FILELIST.with(|fl| {
+        let names = fl.borrow();
+        let end = names.len().min(start_index + usable_rows * piles);
+        names.get(start_index..end).unwrap_or_default().to_vec()
+    });
 
     let mut stdout = crate::winio::out();
 
     let mut index = start_index;
     while index < list_length && row < usable_rows {
-        let filepath = &filelist_snapshot[index];
+        let filepath = &shown[index - start_index];
         let thename = tail(filepath);
         let namelen = breadth(thename);
         let infomaxlen: usize = 7;
@@ -583,7 +588,7 @@ pub fn browse(initial_path: String) -> Option<String> {
             }
             Ok(mut entries) => {
                 // Sort the list.
-                entries.sort_by(|a, b| crate::files::diralphasort(a, b));
+                crate::files::diralphasort(&mut entries);
                 read_the_list(&path, entries);
             }
         }

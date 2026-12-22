@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 #[cfg(not(feature = "tiny"))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1391,8 +1391,7 @@ pub fn write_lockfile(
     let result = lockfile
         .seek(SeekFrom::Start(0))
         .and_then(|_| lockfile.set_len(0))
-        .and_then(|_| lockfile.write_all(&lockdata))
-        .and_then(|_| lockfile.sync_all());
+        .and_then(|_| lockfile.write_all(&lockdata));
     if let Err(error) = result {
         statusline(
             MessageType::Mild,
@@ -2358,16 +2357,10 @@ fn detect_format(content: &[u8], convert: bool) -> FormatType {
         return FormatType::NixFile;
     }
 
-    let mut index = 0;
-    while index < content.len() {
-        match content[index] {
-            b'\n' => return FormatType::NixFile,
-            b'\r' if content.get(index + 1) == Some(&b'\n') => return FormatType::DosFile,
-            _ => index += 1,
-        }
+    match content.iter().position(|&byte| byte == b'\n') {
+        Some(at) if at > 0 && content[at - 1] == b'\r' => FormatType::DosFile,
+        _ => FormatType::NixFile,
     }
-
-    FormatType::NixFile
 }
 
 /// Split external bytes into nano lines while preserving every non-separator
@@ -2378,16 +2371,17 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
 
     let mut lines = Vec::new();
     let mut start = 0usize;
-    let mut index = 0usize;
     let mut count = 0usize;
 
-    while index < content.len() {
-        if content[index] != b'\n' {
-            index += 1;
-            continue;
+    while start < content.len() {
+        // The standard library searches a slice much faster than a loop does.
+        let length = (&content[start..]).skip_until(b'\n').unwrap_or(0);
+        let next = start + length;
+        if content[next - 1] != b'\n' {
+            break;
         }
 
-        let mut end = index;
+        let mut end = next - 1;
         if convert && end > start && content[end - 1] == b'\r' {
             // GNU nano strips a CR directly before every LF once conversion
             // is enabled; only the first separator determines the format
@@ -2396,8 +2390,7 @@ fn decode_file_data(content: &[u8], convert: bool) -> (Vec<LineData>, FormatType
         }
         lines.push(encode_data(&content[start..end]));
         count += 1;
-        index += 1;
-        start = index;
+        start = next;
     }
 
     if start == content.len() {
@@ -3165,7 +3158,7 @@ pub fn execute_command(command: &str) {
 
         // A filter writes stdout and stderr to separate secure staging files.
         // The document is replaced only after both child processes succeed.
-        let mut filter_stdout = if filter_mode {
+        let filter_stdout = if filter_mode {
             match tempfile::NamedTempFile::new() {
                 Ok(file) => Some(file),
                 Err(error) => {
@@ -3461,31 +3454,20 @@ pub fn execute_command(command: &str) {
         } else if !sender_ok {
             statusline(MessageType::Alert, "Piping failed");
         } else if filter_mode {
-            let output = filter_stdout.as_mut().expect("filter stdout staging");
-            let staged_ok = output
-                .as_file_mut()
-                .flush()
-                .and_then(|_| output.as_file().sync_all());
-            if let Err(error) = staged_ok {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not sync filter output: {}", error),
-                );
+            let output = filter_stdout.as_ref().expect("filter stdout staging");
+            let output_path = output.path().to_string_lossy().into_owned();
+            let action = if input_was_marked {
+                UndoType::Cut
             } else {
-                let output_path = output.path().to_string_lossy().into_owned();
-                let action = if input_was_marked {
-                    UndoType::Cut
-                } else {
-                    UndoType::CutToEof
-                };
-                if crate::text::replace_buffer(&output_path, action, "filtering") {
-                    if let Some(lineno) = was_lineno {
-                        crate::search::goto_line_posx(lineno, 0);
-                    }
-                    update_undo(UndoType::CoupleEnd);
-                } else {
-                    statusline(MessageType::Alert, "Could not apply filter output");
+                UndoType::CutToEof
+            };
+            if crate::text::replace_buffer(&output_path, action, "filtering") {
+                if let Some(lineno) = was_lineno {
+                    crate::search::goto_line_posx(lineno, 0);
                 }
+                update_undo(UndoType::CoupleEnd);
+            } else {
+                statusline(MessageType::Alert, "Could not apply filter output");
             }
         }
 
@@ -5778,28 +5760,21 @@ pub fn expand_leading_tilde(path: &str) -> String {
 // C: int diralphasort(const void *va, const void *vb)
 // ---------------------------------------------------------------------------
 #[cfg(any(feature = "tabcomp", feature = "browser"))]
-pub fn diralphasort(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_is_dir = confined_is_dir(a).unwrap_or(false);
-    let b_is_dir = confined_is_dir(b).unwrap_or(false);
+pub fn diralphasort(names: &mut Vec<String>) {
+    // Look at each name just once, not for every comparison.
+    let mut entries: Vec<(bool, String)> = std::mem::take(names)
+        .into_iter()
+        .map(|name| (!confined_is_dir(&name).unwrap_or(false), name))
+        .collect();
 
-    if a_is_dir && !b_is_dir {
-        return std::cmp::Ordering::Less;
-    }
-    if !a_is_dir && b_is_dir {
-        return std::cmp::Ordering::Greater;
-    }
+    entries.sort_by(|(a_is_file, a), (b_is_file, b)| {
+        a_is_file
+            .cmp(b_is_file)
+            .then_with(|| mbstrcasecmp(a, b).cmp(&0))
+            .then_with(|| a.cmp(b))
+    });
 
-    // Case-insensitive compare
-    let diff = mbstrcasecmp(a, b);
-    if diff != 0 {
-        if diff < 0 {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    } else {
-        a.cmp(b)
-    }
+    names.extend(entries.into_iter().map(|(_, name)| name));
 }
 
 // ---------------------------------------------------------------------------
@@ -6025,7 +6000,7 @@ pub fn input_tab(morsel: &str, place: &mut usize, refresh_func: fn(), listed: &m
     // Show list if more than one possible completion
     if matches.len() > 1 {
         // Sort matches
-        matches.sort_by(|a, b| diralphasort(a, b));
+        diralphasort(&mut matches);
 
         if !*listed {
             beep();
@@ -6267,6 +6242,22 @@ mod tests {
                 "input={input:?}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "tabcomp")]
+    fn listings_have_directories_first_and_ignore_case() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["zoo", "Bar"] {
+            std::fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        for file in ["b", "C", "a", "A"] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let path = |name| root.path().join(name).to_str().unwrap().to_string();
+        let mut names = ["b", "zoo", "C", "a", "Bar", "A"].map(path).to_vec();
+        super::diralphasort(&mut names);
+        assert_eq!(names, ["Bar", "zoo", "A", "a", "b", "C"].map(path));
     }
 
     #[test]

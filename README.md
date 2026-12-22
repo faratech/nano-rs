@@ -11,7 +11,7 @@ It started as a mechanical 1:1 transliteration of nano's C source — same files
 - **Wired the skeleton up.** The first port compiled but was full of stubs. Search/replace, go-to-line, navigation, cut/copy/paste, the file browser, and the help viewer were each ported back to behavioral parity with their C originals.
 - **Got the details right.** Unicode input, cursor placement, display fill, mouse-click positioning, multibuffer via a real buffer ring, full syntax-highlight painting with lazy syntax loading, reading from a pipe, and emergency-saving modified buffers on `SIGHUP`/`SIGTERM`. An internal error (a Rust panic) saves them too, unless it struck while the editor's own state was being changed; a segmentation fault does not.
 - **Hunted the parity bugs.** A focused audit pass eliminated **57 correctness-and-parity bugs** in one sweep — restoring C-style linked-list walks in the renderer, killing per-keystroke state lookups in hot paths, and replacing every "simplified" stub that diverged from nano's behavior.
-- **Made it small and portable.** A size pass shrank the optimized release binary **4.65× (2.63 MiB → ~580 KB)** with *all* features compiled in, and CI ships static musl Linux builds and native Windows MSVC builds with a built-in self-updater.
+- **Made it small and portable.** The release build is optimized for size, with *all* features compiled in, and CI ships static musl Linux builds and native Windows MSVC builds with a built-in self-updater.
 
 The result is ~51k lines of Rust across 20 modules that track the C source. It follows **GNU nano 9.4**, including `set modernbindings`, `set arrowcolor` and `set newbuffer`; like upstream, it no longer writes files in the old Mac format.
 
@@ -22,7 +22,7 @@ cargo build --release      # → target/release/nano
 ./target/release/nano file.txt
 ```
 
-Requires **Rust 1.100.0+** (2024 edition). The default build enables the full feature set; a `cargo build --release` yields a stripped, LTO'd binary under 1 MB (a `build-std` size pass takes it to ~580 KB).
+Requires **Rust 1.100.0+** (2024 edition). The default build enables the full feature set; a `cargo build --release` yields a stripped, LTO'd binary of about 2 MB (`scripts/build-min.sh` takes it to 1.6 MB).
 
 ## Features & build flags
 

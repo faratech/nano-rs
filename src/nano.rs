@@ -1348,7 +1348,7 @@ pub fn block_sigwinch(blockit: bool) {
 pub fn block_sigwinch(_blockit: bool) {}
 
 /* C: void handle_sigwinch(int signal) */
-#[cfg(all(unix, not(feature = "tiny")))]
+#[cfg(all(target_os = "linux", not(feature = "tiny")))]
 extern "C" fn handle_sigwinch(_signal: libc::c_int) {
     THE_WINDOW_RESIZED.store(true, Ordering::SeqCst);
 }
@@ -1356,7 +1356,7 @@ extern "C" fn handle_sigwinch(_signal: libc::c_int) {
 /* C: void set_up_sigwinch_handler(void) */
 #[cfg(not(feature = "tiny"))]
 pub fn set_up_sigwinch_handler() {
-    #[cfg(all(unix, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut deed: libc::sigaction = std::mem::zeroed();
         deed.sa_sigaction = handle_sigwinch as *const () as libc::sighandler_t;
@@ -4523,11 +4523,12 @@ mod signal_tests {
         handle_hupterm(libc::SIGTERM);
         assert_eq!(TERMINATION_SIGNAL.swap(0, Ordering::SeqCst), libc::SIGTERM);
 
-        THE_WINDOW_RESIZED.store(false, Ordering::SeqCst);
-        #[cfg(not(feature = "tiny"))]
-        handle_sigwinch(libc::SIGWINCH);
-        #[cfg(not(feature = "tiny"))]
-        assert!(THE_WINDOW_RESIZED.swap(false, Ordering::SeqCst));
+        #[cfg(all(target_os = "linux", not(feature = "tiny")))]
+        {
+            THE_WINDOW_RESIZED.store(false, Ordering::SeqCst);
+            handle_sigwinch(libc::SIGWINCH);
+            assert!(THE_WINDOW_RESIZED.swap(false, Ordering::SeqCst));
+        }
 
         #[cfg(not(feature = "tiny"))]
         {

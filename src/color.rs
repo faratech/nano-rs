@@ -449,7 +449,8 @@ pub fn check_the_multis(line_ptr: &LinePtr) {
         return;
     }
 
-    let line_data = line_ptr.borrow().data.clone();
+    let node = line_ptr.borrow();
+    let line_data = &node.data;
 
     // Walk each color rule looking for multiline regexes.
     let mut ink_ptr: *const ColorType = unsafe {
@@ -496,12 +497,7 @@ pub fn check_the_multis(line_ptr: &LinePtr) {
         let afterstart = &line_data.as_bytes()[start_eo..];
         let anend = end_regex.find(afterstart).is_some();
 
-        let multidata_val = line_ptr
-            .borrow()
-            .multidata
-            .get(id)
-            .copied()
-            .unwrap_or(NOTHING);
+        let multidata_val = node.multidata.get(id).copied().unwrap_or(NOTHING);
 
         let matches_current = match multidata_val {
             x if x == NOTHING => {

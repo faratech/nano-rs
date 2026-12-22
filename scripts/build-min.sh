@@ -1,7 +1,9 @@
 #!/bin/sh
 # Build the smallest possible release binary: the size-tuned [profile.release]
 # (Cargo.toml) plus a from-source std/core built with the immediate-abort panic
-# strategy (no panic formatting machinery) and optimize_for_size.
+# strategy (no panic formatting machinery) and optimize_for_size.  The price is
+# that an internal error does not save the modified buffers, as it does in the
+# normal release build.
 #
 # Requires: nightly toolchain + the rust-src component
 #   rustup toolchain install nightly && rustup component add rust-src --toolchain nightly

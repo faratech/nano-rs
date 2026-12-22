@@ -35,12 +35,14 @@ impl LineData {
     /// Construct one already-split line from external bytes, encoding NUL as
     /// the internal LF sentinel used throughout nano's buffer machinery.
     pub fn from_external(bytes: &[u8]) -> Self {
-        Self(
-            bytes
-                .iter()
-                .map(|&byte| if byte == 0 { b'\n' } else { byte })
-                .collect(),
-        )
+        let mut data = bytes.to_vec();
+        // Hardly any line contains a NUL, and looking for one is quick.
+        if data.contains(&0) {
+            for byte in data.iter_mut().filter(|byte| **byte == 0) {
+                *byte = b'\n';
+            }
+        }
+        Self(data)
     }
 
     /// Construct bytes already in nano's internal representation.

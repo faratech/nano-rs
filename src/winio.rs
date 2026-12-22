@@ -7660,7 +7660,7 @@ mod tests {
     #[test]
     fn large_macro_replay_prepends_once_and_preserves_order() {
         reset_input_buffer();
-        const MACRO_LEN: i32 = 100_000;
+        const MACRO_LEN: i32 = if cfg!(miri) { 1_000 } else { 100_000 };
         const CODE_BASE: i32 = 10_000;
         MACRO_BUFFER
             .with(|buffer| *buffer.borrow_mut() = (CODE_BASE..CODE_BASE + MACRO_LEN).collect());

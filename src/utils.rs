@@ -477,9 +477,8 @@ pub fn get_page_start(column: usize) -> usize {
 pub fn xplustabs() -> usize {
     STATE.with(|s| {
         let st = s.borrow();
-        let current_x = st.current_x();
-        let data = st.current_line_data();
-        wideness(&data, current_x)
+        let line = st.openfile.as_ref().and_then(|of| of.current.as_ref());
+        line.map_or(0, |line| wideness(&line.borrow().data, st.current_x()))
     })
 }
 
@@ -492,6 +491,12 @@ pub fn actual_x<T: AsRef<[u8]> + ?Sized>(text: &T, column: usize) -> usize {
     let mut pos: usize = 0;
 
     while pos < bytes.len() {
+        let run = crate::chars::printable_run(&bytes[pos..], column - width);
+        if run > 0 {
+            pos += run;
+            width += run;
+            continue;
+        }
         let charlen = crate::chars::advance_over(&bytes[pos..], &mut width);
         if width > column {
             break;
@@ -515,6 +520,16 @@ pub fn wideness<T: AsRef<[u8]> + ?Sized>(text: &T, maxlen: usize) -> usize {
     let mut pos: usize = 0;
 
     while pos < bytes.len() {
+        let run = crate::chars::printable_run(&bytes[pos..], remaining);
+        if run > 0 {
+            width += run;
+            pos += run;
+            remaining -= run;
+            if remaining == 0 {
+                break;
+            }
+            continue;
+        }
         let charlen = crate::chars::advance_over(&bytes[pos..], &mut width);
         if remaining <= charlen {
             break;
@@ -534,6 +549,12 @@ pub fn breadth<T: AsRef<[u8]> + ?Sized>(text: &T) -> usize {
     let mut pos: usize = 0;
 
     while pos < bytes.len() {
+        let run = crate::chars::printable_run(&bytes[pos..], usize::MAX);
+        if run > 0 {
+            span += run;
+            pos += run;
+            continue;
+        }
         let charlen = crate::chars::advance_over(&bytes[pos..], &mut span);
         pos += charlen;
     }
@@ -643,6 +664,43 @@ pub fn without_error_number(message: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measuring_in_runs_agrees_with_measuring_each_character() {
+        crate::chars::remember_utf8(true);
+        STATE.with(|s| s.borrow_mut().tabsize = 8);
+        let long = "plain text ".repeat(9);
+        for text in [
+            "",
+            "a",
+            "\t",
+            "a\tb",
+            "é",
+            "aé日本b\x01c",
+            "ab\u{300}c\td",
+            &long,
+        ] {
+            let bytes = text.as_bytes();
+            // The width up to and including each character, one by one.
+            let (mut widths, mut width, mut pos) = (vec![(0, 0)], 0, 0);
+            while pos < bytes.len() {
+                pos += crate::chars::advance_over(&bytes[pos..], &mut width);
+                widths.push((pos, width));
+            }
+            assert_eq!(breadth(text), width, "{text:?}");
+            for &(end, columns) in &widths {
+                assert_eq!(wideness(text, end), columns, "{text:?} up to {end}");
+            }
+            for column in 0..width + 2 {
+                let end = widths.iter().take_while(|entry| entry.1 <= column).last();
+                assert_eq!(
+                    actual_x(text, column),
+                    end.unwrap().0,
+                    "{text:?} at {column}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_number_of_a_system_error_is_not_shown() {
