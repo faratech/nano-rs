@@ -3915,16 +3915,59 @@ pub fn do_full_justify() {
 /* C: void construct_argument_list(char ***arguments, char *command, char *filename) */
 #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
 pub fn construct_argument_list(command: &str, filename: &str) -> Vec<String> {
-    let mut args: Vec<String> = command.split_whitespace().map(|s| s.to_string()).collect();
+    let mut args = if cfg!(windows) {
+        split_windows_command(command)
+    } else {
+        command.split_whitespace().map(|s| s.to_string()).collect()
+    };
     args.push(filename.to_string());
     args
 }
 
+/// Split a command at its blanks, except at those between double quotes, as many
+/// programs on Windows live in "C:\Program Files".
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn split_windows_command(command: &str) -> Vec<String> {
+    // The nanorc parser has taken off the quotes when there were no arguments.
+    let path = std::path::Path::new(command);
+    if path.is_absolute() && path.is_file() {
+        return vec![command.to_string()];
+    }
+    let mut args = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    for character in command.chars() {
+        if character == '"' {
+            quoted = !quoted;
+            current.get_or_insert_default();
+        } else if character.is_whitespace() && !quoted {
+            args.extend(current.take());
+        } else {
+            current.get_or_insert_default().push(character);
+        }
+    }
+    args.extend(current);
+    args
+}
+
+/// The exit status of a tool that ended by itself.  A signal leaves no status, and
+/// a crash on Windows leaves a negative one.
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn normal_exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    status.code().filter(|&code| code >= 0)
+}
+
+/// A command for the program that the user configured as speller, linter or formatter.
+#[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+fn tool_command(program: &str) -> std::io::Result<std::process::Command> {
+    #[cfg(windows)]
+    return crate::winproc::tool_command(program);
+    #[cfg(not(windows))]
+    Ok(std::process::Command::new(program))
+}
+
 /* C: bool replace_buffer(const char *filename, undo_type action, const char *operation) */
-#[cfg(all(
-    unix,
-    any(not(feature = "tiny"), feature = "speller", feature = "formatter")
-))]
+#[cfg(any(not(feature = "tiny"), feature = "speller", feature = "formatter"))]
 pub fn replace_buffer(filename: &str, action: UndoType, operation: &str) -> bool {
     let replacement = match std::fs::read(filename) {
         Ok(bytes) => bytes,
@@ -3977,32 +4020,35 @@ pub fn replace_buffer(filename: &str, action: UndoType, operation: &str) -> bool
     true
 }
 
-/* Windows stub for replace_buffer */
-#[cfg(all(
-    not(unix),
-    any(not(feature = "tiny"), feature = "speller", feature = "formatter")
-))]
-pub fn replace_buffer(_filename: &str, _action: UndoType, _operation: &str) -> bool {
-    false // Not supported on Windows
+/// Run a speller or formatter, and tell whether ^C ended it.  An interactive
+/// speller gets the whole console, and decides for itself what ^C does.
+#[cfg(all(windows, any(feature = "speller", feature = "formatter")))]
+fn run_tool(
+    args: &[String],
+    interactive: bool,
+) -> (std::io::Result<std::process::ExitStatus>, bool) {
+    use crate::winproc::{ConsoleSession, spawn_in_job};
+
+    let session = if interactive {
+        ConsoleSession::hand_over()
+    } else {
+        ConsoleSession::start(false)
+    };
+    let status = tool_command(&args[0]).and_then(|mut tool| {
+        tool.args(&args[1..]);
+        if !interactive {
+            // It must not take the keys that are meant for the editor.
+            tool.stdin(std::process::Stdio::null());
+        }
+        spawn_in_job(&mut tool)?.wait()
+    });
+    (status, session.was_cancelled())
 }
 
 /* C: void treat(char *tempfile_name, char *theprogram, bool spelling) */
 #[cfg(any(feature = "speller", feature = "formatter"))]
 pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
     use std::fs;
-    use std::process::Command;
-
-    if cfg!(not(unix)) {
-        let tool = if spelling { "speller" } else { "formatter" };
-        statusline(
-            MessageType::Alert,
-            &format!(
-                "External {} execution is not supported on this platform",
-                tool
-            ),
-        );
-        return;
-    }
 
     let was_lineno = with_state(|s| {
         s.openfile
@@ -4066,18 +4112,21 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         })
         .flatten();
 
-    if spelling {
+    if !spelling {
+        statusbar(tr!("Invoking formatter..."));
+    } else if cfg!(not(windows)) {
         // Leave terminal raw mode for interactive spell checker.
         let _ = crossterm::terminal::disable_raw_mode();
-    } else {
-        statusbar(tr!("Invoking formatter..."));
     }
 
     let args = construct_argument_list(theprogram, tempfile_name);
 
     // Fork and exec.
     block_sigwinch(true);
-    let status = Command::new(&args[0]).args(&args[1..]).status();
+    #[cfg(not(windows))]
+    let status = tool_command(&args[0]).and_then(|mut tool| tool.args(&args[1..]).status());
+    #[cfg(windows)]
+    let (status, cancelled) = run_tool(&args, spelling);
     block_sigwinch(false);
 
     if spelling {
@@ -4094,7 +4143,22 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         full_refresh();
     }
 
+    #[cfg(windows)]
+    if cancelled {
+        statusline(MessageType::Alert, tr!("Cancelled"));
+        return;
+    }
+
     match status {
+        #[cfg(windows)]
+        Err(e) => {
+            statusline(
+                MessageType::Alert,
+                &format!(tr!("Error invoking '{}': {}"), args[0], e),
+            );
+            return;
+        }
+        #[cfg(not(windows))]
         Err(e) => {
             statusline(MessageType::Alert, &format!(tr!("Could not fork: {}"), e));
             return;
@@ -4102,17 +4166,16 @@ pub fn treat(tempfile_name: &str, theprogram: &str, spelling: bool) {
         Ok(s) => {
             // C: if (!WIFEXITED(status) || WEXITSTATUS(status) > 2) -> "Error invoking" + return;
             //    else if (WEXITSTATUS(status) != 0) -> "Program complained".
-            // A process killed by a signal has no exit code (code()==None) and must
-            // take the error-and-return path, not fall through to read the temp file.
-            let exited_normally = s.code().is_some();
-            let code = s.code().unwrap_or(-1);
-            if !exited_normally || code > 2 {
+            // A tool that crashed or was killed must take the error-and-return
+            // path, not fall through to read the temp file.
+            let code = normal_exit_code(s);
+            if code.is_none_or(|code| code > 2) {
                 statusline(
                     MessageType::Alert,
                     &format!(tr!("Error invoking '{}'"), args[0]),
                 );
                 return;
-            } else if code != 0 {
+            } else if code != Some(0) {
                 statusline(
                     MessageType::Alert,
                     &format!(tr!("Program '{}' complained"), args[0]),
@@ -4446,7 +4509,7 @@ fn get_region_as_lines_coords() -> Option<(LinePtr, usize, LinePtr, usize)> {
 /// A speller helper, found the way C nano's execlp() finds it except that
 /// empty and relative PATH entries are skipped: spell checking a file inside
 /// an untrusted directory must not run a `sort` or `spell` planted there.
-#[cfg(feature = "speller")]
+#[cfg(all(feature = "speller", not(windows)))]
 fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
     std::env::var_os("PATH")
         .and_then(|path| crate::utils::find_in_path_value(program, &path))
@@ -4459,20 +4522,11 @@ fn speller_command(program: &str) -> std::io::Result<std::process::Command> {
         })
 }
 
-/* C: void spell_check(const char *tempfile_name) */
-#[cfg(feature = "speller")]
-pub fn spell_check(tempfile_name: &str) {
+/// Let a spell checker look for the misspelled words in the given file.  Returns
+/// one word per line, in alphabetical order, and what went wrong, if anything.
+#[cfg(all(feature = "speller", not(windows)))]
+fn find_misspellings(tempfile_name: &str) -> (Vec<u8>, Option<String>) {
     use std::process::Stdio;
-
-    if cfg!(not(unix)) {
-        statusline(
-            MessageType::Alert,
-            "External spell checking is not supported on this platform",
-        );
-        return;
-    }
-
-    statusbar(tr!("Invoking spell checker..."));
 
     // Use 'hunspell'; when that isn't installed, fall back to 'spell'.
     let checked = std::fs::File::open(tempfile_name).and_then(|input| {
@@ -4485,9 +4539,11 @@ pub fn spell_check(tempfile_name: &str) {
             .stdin(input)
             .output()
     });
-    let (found_words, speller_failed) = match checked {
-        Ok(output) => (output.stdout, !output.status.success()),
-        Err(_) => (Vec::new(), true),
+    let complaint = |program: &str| Some(format!(tr!("Error invoking '{}'"), program));
+    let (found_words, failure) = match checked {
+        Ok(output) if output.status.success() => (output.stdout, None),
+        Ok(output) => (output.stdout, complaint("spell")),
+        Err(_) => (Vec::new(), complaint("spell")),
     };
 
     // Use -f to mix upper and lower case.  As sort reads all of its input
@@ -4505,16 +4561,69 @@ pub fn spell_check(tempfile_name: &str) {
         }
         child.wait_with_output()
     });
-    let misspellings = match sorted {
-        Ok(output) if output.status.success() => output.stdout,
-        _ => {
-            statusline(
-                MessageType::Alert,
-                &format!(tr!("Error invoking '{}'"), "sort"),
-            );
-            return;
+    match sorted {
+        Ok(output) if output.status.success() => (output.stdout, failure),
+        _ => (Vec::new(), complaint("sort")),
+    }
+}
+
+/// The same for Windows, which has no "spell", but a spell checker of its own, and
+/// whose "sort" cannot mix upper and lower case.
+#[cfg(all(feature = "speller", windows))]
+fn find_misspellings(tempfile_name: &str) -> (Vec<u8>, Option<String>) {
+    use crate::winproc::{ConsoleSession, spawn_in_job};
+    use std::process::Stdio;
+
+    let session = ConsoleSession::start(false);
+    let run_hunspell = || -> std::io::Result<Vec<u8>> {
+        let mut hunspell = tool_command("hunspell")?;
+        hunspell
+            .args(["-l", "-i", "UTF-8"])
+            .stdin(std::fs::File::open(tempfile_name)?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let output = spawn_in_job(&mut hunspell)?.wait_with_output()?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(std::io::Error::other("hunspell failed"))
         }
     };
+    // Hunspell fails when it has no dictionary for the language of the user.
+    let found = run_hunspell()
+        .map(|words| String::from_utf8_lossy(&words).into_owned())
+        .or_else(|_| {
+            let text = std::fs::read(tempfile_name)?;
+            let text = String::from_utf8_lossy(&text).into_owned();
+            Ok(crate::winproc::find_misspellings(text)?.join("\n"))
+        });
+    if session.was_cancelled() {
+        return (Vec::new(), Some(tr!("Cancelled").to_string()));
+    }
+    match found {
+        Ok(words) => (sort_words(&words).into_bytes(), None),
+        Err(error) => {
+            let error: std::io::Error = error;
+            let failure = format!(tr!("Could not check spelling: {}"), error);
+            (Vec::new(), Some(failure))
+        }
+    }
+}
+
+/// Sort words the way `sort -f` does.
+#[cfg(all(feature = "speller", any(windows, test)))]
+fn sort_words(words: &str) -> String {
+    let mut words: Vec<&str> = words.split_whitespace().collect();
+    words.sort_by_cached_key(|word| (word.to_uppercase(), *word));
+    words.join("\n")
+}
+
+/* C: void spell_check(const char *tempfile_name) */
+#[cfg(feature = "speller")]
+pub fn spell_check(tempfile_name: &str) {
+    statusbar(tr!("Invoking spell checker..."));
+
+    let (misspellings, failure) = find_misspellings(tempfile_name);
     let misspellings = String::from_utf8_lossy(&misspellings);
 
     // Save/restore flag states for case-sensitive forward non-regex search.
@@ -4538,11 +4647,8 @@ pub fn spell_check(tempfile_name: &str) {
     state_mut().flags = stash;
     state_mut().refresh_needed = true;
 
-    if speller_failed {
-        statusline(
-            MessageType::Alert,
-            &format!(tr!("Error invoking '{}'"), "spell"),
-        );
+    if let Some(failure) = failure {
+        statusline(MessageType::Alert, &failure);
     } else {
         statusline(MessageType::Remark, tr!("Finished checking spelling"));
     }
@@ -4712,9 +4818,9 @@ pub fn do_linter() {
     let mut lintings = Vec::new();
     let read_result = std::io::Read::read_to_end(&mut reader, &mut lintings);
     drop(reader);
-    let exit_code = child.wait().ok().and_then(|status| status.code());
+    let exit_code = child.wait().ok().and_then(normal_exit_code);
 
-    // A linter that was killed by a signal has no exit code.
+    // A linter that crashed or was killed has no normal exit code.
     if exit_code.is_none_or(|code| code > 2) {
         statusline(
             MessageType::Alert,
@@ -4898,7 +5004,7 @@ fn spawn_with_joined_output(
     args: &[String],
 ) -> std::io::Result<(std::io::PipeReader, std::process::Child)> {
     let (reader, writer) = std::io::pipe()?;
-    let child = std::process::Command::new(&args[0])
+    let child = tool_command(&args[0])?
         .args(&args[1..])
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
@@ -5505,6 +5611,40 @@ pub fn complete_a_word() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "speller")]
+    #[test]
+    fn misspelled_words_are_sorted_regardless_of_case() {
+        assert_eq!(
+            super::sort_words("teh\r\nbeta\r\nTeh\r\nAlpha\r\nteh\r\n"),
+            "Alpha\nbeta\nTeh\nteh\nteh"
+        );
+    }
+
+    #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn quotes_keep_the_parts_of_a_windows_command_together() {
+        use super::split_windows_command;
+
+        for (command, expected) in [
+            ("tidy  -q -m ", &["tidy", "-q", "-m"][..]),
+            (
+                r#""C:\Program Files\LLVM\clang-format.exe" -i"#,
+                &[r"C:\Program Files\LLVM\clang-format.exe", "-i"],
+            ),
+            (r#"tool --name="a b" """#, &["tool", "--name=a b", ""]),
+            ("  ", &[]),
+        ] {
+            assert_eq!(split_windows_command(command), expected, "{command}");
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("my tool");
+        std::fs::write(&program, "").unwrap();
+        let program = program.to_str().unwrap();
+        assert_eq!(split_windows_command(program), [program]);
+    }
 
     #[cfg(feature = "linter")]
     #[test]

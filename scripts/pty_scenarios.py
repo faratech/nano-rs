@@ -117,6 +117,19 @@ def expect_shown(*texts: bytes) -> Callable[[Run], str | None]:
     return check
 
 
+def check_repainted_screen(run: Run) -> str | None:
+    """Check that nano, back from another program's screen, draws all of its own."""
+    parts = bytes(run.session.transcript).split(b"\x1b[?1049h")
+    if len(parts) != 3:
+        return f"entered the alternate screen {len(parts) - 1} times"
+    if b"Read 0 lines" in parts[1].split(b"\x1b[?1049l")[-1]:
+        return "drew a message on the screen of the shell"
+    for text in (b"GNU nano", b"one", b"Read 0 lines", b"^G"):
+        if text not in parts[2]:
+            return f"did not draw {text!r} again"
+    return None
+
+
 def tilde_name(target: Path) -> bytes:
     """Name the file by way of the home directory; for root, nano ignores $HOME."""
     home = Path("~root").expanduser() if os.geteuid() == 0 else target.parent.parent / "home"
@@ -167,6 +180,82 @@ def scenarios() -> list[Scenario]:
             b"c\nb\na\n",
             [DOWN, b"\x14", b"|sort" + ENTER, b"X", SAVE],
             b"a\nXb\nc\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "filter-only-the-selection",
+            b"hello world\nsecond\n",
+            [RIGHT * 6, MARK, END, b"\x14|tr a-z A-Z\r", SAVE],
+            b"hello WORLD\nsecond\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "undo-a-filter",
+            b"b\na\n",
+            [b"\x14|sort\r", UNDO, b"X", SAVE],
+            b"Xb\na\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "redo-a-filter",
+            b"b\na\n",
+            [b"\x14|sort\r", UNDO, REDO, SAVE],
+            b"a\nb\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "filter-that-fails",
+            b"one\ntwo\n",
+            [b"\x14|sh -c 'echo changed; echo oops >&2; exit 7'\r", b"X", SAVE],
+            b"Xone\ntwo\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "insert-the-output-of-a-command",
+            b"one\n",
+            [END, b"\x14echo out; echo err >&2\r", SAVE],
+            b"oneout\nerr\n\n",
+            settle=0.5,
+        ),
+        # GNU nano's sample.nanorc uses "||" together with an undo, because there
+        # the text gets cut.  Here the text stays, with and without the undo.
+        Scenario(
+            "pipe-to-a-command-and-undo",
+            b"one\ntwo\n",
+            [b"Y", b"\x14||cat >seen.txt\r", UNDO, b"X", SAVE],
+            b"YXone\ntwo\n",
+            others={"seen.txt": b"Yone\ntwo\n"},
+            settle=0.5,
+        ),
+        Scenario(
+            "pipe-to-a-command-keeps-the-text",
+            b"one\ntwo\n",
+            [b"\x14||cat >seen.txt\r", b"X", SAVE],
+            b"Xone\ntwo\n",
+            others={"seen.txt": b"one\ntwo\n"},
+            settle=0.5,
+            common=False,
+        ),
+        Scenario(
+            "the-screen-is-complete-after-a-double-pipe",
+            b"one\n",
+            [b"\x14||cat >/dev/null\r"],
+            settle=0.5,
+            common=False,
+            check=check_repainted_screen,
+        ),
+        Scenario(
+            "cancel-a-command",
+            b"one\n",
+            [b"\x14echo partial; sleep 30\r", CANCEL, b"X", SAVE],
+            b"Xone\n",
+            settle=0.5,
+        ),
+        Scenario(
+            "cancel-a-filter-with-children",
+            b"one\n",
+            [b"\x14|sh -c 'sleep 30 & sleep 30; cat'\r", CANCEL, b"X", SAVE],
+            b"Xone\n",
             settle=0.5,
         ),
         Scenario("shift-tab-unindents", b"\tabc\n", [b"\x1b[Z", SAVE], b"abc\n"),

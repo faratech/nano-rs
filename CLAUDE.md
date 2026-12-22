@@ -34,6 +34,8 @@ cargo check --features libmagic
 cargo check --all-features
 ```
 
+On Windows, `cargo test` also runs `tests/windows_console.rs`, which types into the real `nano.exe` in a pseudoconsole. On Linux, `scripts/pty_scenarios.py --candidate target/debug/nano` does the like.
+
 The debug binary is `target/debug/nano`; release output is `target/release/nano`.
 
 ## Feature Flags
@@ -78,6 +80,7 @@ The implementation is a direct module-by-module Rust transliteration of GNU nano
 | nanorc parsing | `rcfile.rs` |
 | history files and position log | `history.rs` |
 | self-install and updater | `installer.rs` |
+| running other programs on Windows (jobs, console modes, ^C) | `winproc.rs` |
 
 ## Rust Design Notes
 

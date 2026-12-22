@@ -53,6 +53,8 @@ pub mod search;
 pub mod text;
 pub mod utils;
 pub mod winio;
+#[cfg(windows)]
+mod winproc;
 
 /// Minimal gettext pass-through macro.
 /// C: _("string") or P_("singular","plural",n)

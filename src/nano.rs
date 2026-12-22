@@ -31,10 +31,10 @@ pub static CONTROL_C_WAS_PRESSED: AtomicBool = AtomicBool::new(false);
 /// C: bool the_window_resized
 pub static THE_WINDOW_RESIZED: AtomicBool = AtomicBool::new(false);
 
-/// Fatal-but-recoverable termination requested by SIGHUP or SIGTERM.  The
-/// handler only stores the signal; emergency saving happens at a safe point in
-/// the main loop.
-#[cfg(unix)]
+/// Fatal-but-recoverable termination requested by SIGHUP or SIGTERM, or by closing
+/// the window on Windows.  The handler only stores the signal; emergency saving
+/// happens at a safe point in the main loop.
+#[cfg(any(unix, windows))]
 static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 /// SIGTSTP is likewise deferred so terminal I/O and AppState mutation never run
@@ -1249,6 +1249,12 @@ extern "C" fn handle_hupterm(signal: libc::c_int) {
     TERMINATION_SIGNAL.store(signal, Ordering::SeqCst);
 }
 
+/// The counterpart of SIGHUP, for when the window gets closed.
+#[cfg(windows)]
+pub fn request_termination() {
+    TERMINATION_SIGNAL.store(1, Ordering::SeqCst);
+}
+
 /* C: void handle_crash(int signal) */
 #[cfg(all(unix, not(feature = "tiny"), not(debug_assertions)))]
 extern "C" fn handle_crash(signal: libc::c_int) {
@@ -1276,7 +1282,7 @@ extern "C" fn request_suspend(_signal: libc::c_int) {
 }
 
 pub(crate) fn process_pending_signal_requests() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let signal = TERMINATION_SIGNAL.swap(0, Ordering::SeqCst);
         if signal != 0 {
@@ -1367,6 +1373,8 @@ pub fn set_up_sigwinch_handler() {
 
 /* C: void set_up_signal_handlers(void) */
 pub fn set_up_signal_handlers() {
+    #[cfg(windows)]
+    crate::winproc::install_console_handler();
     #[cfg(unix)]
     unsafe {
         // Trap SIGINT and SIGQUIT (ignore them).

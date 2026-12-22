@@ -1,6 +1,6 @@
 [package]
 name = "nano"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.0"
 
@@ -56,18 +56,31 @@ libc = "0.2"
 windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 # Embeds Windows version metadata (media/nano.rc) via build.rs on Windows.
 [build-dependencies]
 embed-resource = "3"
 
+[[test]]
+name = "windows_console"
+required-features = ["color", "formatter", "linter", "multibuffer", "nanorc", "speller"]
+
 [dev-dependencies]
 proptest = "1"
+
+# Runs the editor in a pseudoconsole (tests/windows_console.rs).
+[target.'cfg(windows)'.dev-dependencies]
+portable-pty = "0.9"
 
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm-0.29.0" }

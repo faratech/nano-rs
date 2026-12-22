@@ -2823,6 +2823,8 @@ impl CommandSession {
     fn resume_editor_terminal(&mut self) {
         if self.terminal_was_left {
             terminal_init();
+            // The alternate screen starts out empty.
+            crate::winio::titlebar(None);
             state_mut().refresh_needed = true;
             self.terminal_was_left = false;
         }
@@ -2839,10 +2841,7 @@ impl Drop for CommandSession {
         unsafe {
             libc::sigaction(libc::SIGINT, &self.old_sigint, std::ptr::null_mut());
         }
-        if self.terminal_was_left {
-            terminal_init();
-            state_mut().refresh_needed = true;
-        }
+        self.resume_editor_terminal();
         if let Some(settings) = self.old_termios.as_ref() {
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings);
@@ -2959,6 +2958,18 @@ fn append_pipe_text(output: &mut Vec<u8>, text: &[u8]) {
     );
 }
 
+/// What to put between the lines that a command gets to read.  Many programs on
+/// Windows find the end of a line only when there is a CR, so there the text goes
+/// out the way it would be saved.
+#[cfg(not(feature = "tiny"))]
+fn piped_line_separator(format: FormatType) -> &'static [u8] {
+    if cfg!(windows) {
+        separator_for_format(format)
+    } else {
+        b"\n"
+    }
+}
+
 /// Append the region between (top, top_x) and (bottom, bottom_x) to the
 /// piped input, recoding embedded newlines like the line walker does.
 #[cfg(not(feature = "tiny"))]
@@ -2968,6 +2979,7 @@ fn append_marked_region(
     top_x: usize,
     bottom: &LinePtr,
     bottom_x: usize,
+    separator: &[u8],
 ) {
     let mut line = Some(top.clone());
     while let Some(node) = line {
@@ -2985,14 +2997,14 @@ fn append_marked_region(
         if is_bottom {
             break;
         }
-        output.push(b'\n');
+        output.extend_from_slice(separator);
         line = next;
     }
 }
 
 /// Append the whole buffer (up to the final magic line) to the piped input.
 #[cfg(not(feature = "tiny"))]
-fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr) {
+fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr, separator: &[u8]) {
     let mut line = Some(filetop.clone());
     while let Some(node) = line {
         let (data, next) = {
@@ -3004,7 +3016,7 @@ fn append_whole_buffer(output: &mut Vec<u8>, filetop: &LinePtr) {
         }
         append_pipe_text(output, &data);
         if next.is_some() {
-            output.push(b'\n');
+            output.extend_from_slice(separator);
         }
         line = next;
     }
@@ -3045,9 +3057,10 @@ fn command_input_snapshot() -> Vec<u8> {
                 prev.current.clone(),
                 prev.current_x,
                 prev.filetop.clone(),
+                piped_line_separator(prev.fmt),
             ))
         });
-        let Some((mark, mark_x, current, current_x, filetop)) = source else {
+        let Some((mark, mark_x, current, current_x, filetop, separator)) = source else {
             return output;
         };
         let Some(filetop) = filetop else {
@@ -3055,25 +3068,27 @@ fn command_input_snapshot() -> Vec<u8> {
         };
 
         match mark {
-            None => append_whole_buffer(&mut output, &filetop),
+            None => append_whole_buffer(&mut output, &filetop, separator),
             Some(mark_line) => {
                 let Some(current) = current else {
                     return output;
                 };
                 let (top, top_x, bottom, bottom_x) =
                     order_positions((mark_line, mark_x), (current, current_x));
-                append_marked_region(&mut output, &top, top_x, &bottom, bottom_x);
+                append_marked_region(&mut output, &top, top_x, &bottom, bottom_x, separator);
             }
         }
         return output;
     }
 
-    let marked = with_state(|s| {
+    let (marked, format) = with_state(|s| {
         s.openfile
             .as_ref()
-            .and_then(|buffer| buffer.mark.as_ref())
-            .is_some()
+            .map_or((false, FormatType::Unspecified), |buffer| {
+                (buffer.mark.is_some(), buffer.fmt)
+            })
     });
+    let separator = piped_line_separator(format);
 
     if marked {
         let mut top = None;
@@ -3085,7 +3100,7 @@ fn command_input_snapshot() -> Vec<u8> {
             (Some(top), Some(bottom)) => (top, bottom),
             _ => return output,
         };
-        append_marked_region(&mut output, &top, top_x, &bottom, bottom_x);
+        append_marked_region(&mut output, &top, top_x, &bottom, bottom_x, separator);
         return output;
     }
 
@@ -3094,7 +3109,7 @@ fn command_input_snapshot() -> Vec<u8> {
             .as_ref()
             .and_then(|buffer| buffer.filetop.clone())
     }) {
-        append_whole_buffer(&mut output, &filetop);
+        append_whole_buffer(&mut output, &filetop, separator);
     }
     output
 }
@@ -3109,387 +3124,541 @@ fn send_snapshot(data: &[u8], fd: i32) -> ! {
     unsafe { libc::_exit(status) }
 }
 
-/* C: void execute_command(const char *command)
- * Execute the given command in a shell. */
+/// How a command that nano ran for the user has ended.
 #[cfg(not(feature = "tiny"))]
-pub fn execute_command(command: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+struct CommandOutcome {
+    cancelled: bool,
+    succeeded: bool,
+    /// Whether the command accepted all the text that it was to be given.
+    input_was_sent: bool,
+    /// Whether its output is in the buffer, and has to go when something failed.
+    output_was_ingrafted: bool,
+    /// What a command that is not a filter said about its failure.
+    complaint: String,
+}
 
-        let should_pipe = command.starts_with('|');
-        let capture_output =
-            !(should_pipe && command.len() > 1 && command.chars().nth(1) == Some('|'));
-        let filter_mode = should_pipe && capture_output;
+/// Where a filter leaves its output.  The document gets replaced only after the
+/// filter has succeeded.
+#[cfg(not(feature = "tiny"))]
+struct FilterStaging {
+    output: tempfile::NamedTempFile,
+    diagnostics: tempfile::NamedTempFile,
+}
 
-        SHOULD_PIPE.store(should_pipe, Ordering::SeqCst);
-
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-
-        // The actual command string passed to the shell
-        let cmd_str = if should_pipe {
-            if capture_output {
-                &command[1..]
-            } else {
-                &command[2..]
-            }
-        } else {
-            command
-        };
-        let was_lineno = with_state(|s| {
-            s.openfile
-                .as_ref()
-                .filter(|buffer| buffer.mark.is_none())
-                .and_then(|buffer| buffer.current.as_ref())
-                .map(|line| line.borrow().lineno)
-        });
-        let input_was_marked = should_pipe
-            && with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .and_then(|buffer| buffer.mark.as_ref())
-                    .is_some()
-            });
-        let command_input = if should_pipe {
-            Some(command_input_snapshot())
-        } else {
-            None
-        };
-
-        // A filter writes stdout and stderr to separate secure staging files.
-        // The document is replaced only after both child processes succeed.
-        let filter_stdout = if filter_mode {
-            match tempfile::NamedTempFile::new() {
-                Ok(file) => Some(file),
-                Err(error) => {
+#[cfg(not(feature = "tiny"))]
+impl FilterStaging {
+    fn set_up() -> Option<Self> {
+        let create = |purpose: &str| {
+            tempfile::NamedTempFile::new()
+                .map_err(|error| {
                     statusline(
                         MessageType::Alert,
-                        &format!("Could not create filter output: {}", error),
+                        &format!("Could not create filter {}: {}", purpose, error),
                     );
-                    return;
-                }
-            }
-        } else {
-            None
+                })
+                .ok()
         };
-        let mut filter_stderr = if filter_mode {
-            match tempfile::NamedTempFile::new() {
-                Ok(file) => Some(file),
-                Err(error) => {
-                    statusline(
-                        MessageType::Alert,
-                        &format!("Could not create filter diagnostics: {}", error),
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        Some(Self {
+            output: create("output")?,
+            diagnostics: create("diagnostics")?,
+        })
+    }
 
-        // Non-filter commands stream captured output directly into the editor.
-        let (from_read_fd, from_write_fd) = if filter_mode {
-            (-1, -1)
-        } else {
-            let mut fds = [0i32; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not create pipe: {}", io::Error::last_os_error()),
-                );
-                return;
-            }
-            (fds[0], fds[1])
-        };
+    /// The first line of what the filter wrote to its standard error.
+    fn complaint(&mut self) -> String {
+        let mut bytes = Vec::new();
+        let diagnostics = self.diagnostics.as_file_mut();
+        let _ = diagnostics.seek(SeekFrom::Start(0));
+        let _ = diagnostics.take(16 * 1024).read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines().next().unwrap_or("---").to_string()
+    }
+}
 
-        // Create to_fd pipe (input to command) if piping
-        let (to_read_fd, to_write_fd) = if should_pipe {
-            let mut fds = [0i32; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not create pipe: {}", io::Error::last_os_error()),
-                );
-                if !filter_mode {
-                    unsafe {
-                        libc::close(from_read_fd);
-                        libc::close(from_write_fd);
+/// Try to extract an error message from the inserted output of a command.
+#[cfg(all(not(feature = "tiny"), unix))]
+fn complaint_in_buffer() -> String {
+    with_state(|s| {
+        s.openfile
+            .as_ref()
+            .and_then(|of| of.current.as_ref())
+            .and_then(|c| {
+                let b = c.borrow();
+                b.prev.as_ref().and_then(|pw| pw.upgrade()).map(|prev| {
+                    let pb = prev.borrow();
+                    if let Some(pos) = pb
+                        .data
+                        .as_bytes()
+                        .windows(2)
+                        .position(|window| window == b": ")
+                    {
+                        String::from_utf8_lossy(&pb.data.as_bytes()[pos + 2..]).into_owned()
+                    } else {
+                        "---".to_string()
                     }
-                }
-                return;
-            }
-            (fds[0], fds[1])
-        } else {
-            (-1, -1)
-        };
+                })
+            })
+            .unwrap_or_else(|| "---".to_string())
+    })
+}
 
-        statusbar("Executing...");
-        let mut session = match CommandSession::start(!capture_output) {
-            Ok(session) => session,
-            Err(error) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not prepare command session: {}", error),
-                );
-                unsafe {
-                    if !filter_mode {
-                        libc::close(from_read_fd);
-                        libc::close(from_write_fd);
-                    }
-                    if should_pipe {
-                        libc::close(to_read_fd);
-                        libc::close(to_write_fd);
-                    }
-                }
-                return;
-            }
-        };
+/// Run a command in the shell, and feed it the input, if there is any.  The
+/// output goes to the staging files, or else into the buffer, or, when it is not
+/// to be captured, to the terminal.  Returns None when the command did not run,
+/// after having told why.
+#[cfg(all(not(feature = "tiny"), unix))]
+fn run_command(
+    command: &str,
+    input: Option<Vec<u8>>,
+    staging: Option<&FilterStaging>,
+    capture_output: bool,
+) -> Option<CommandOutcome> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
-        // Fork the child process
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            // Child process
-            unsafe {
-                libc::setpgid(0, 0);
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                if filter_mode {
-                    libc::dup2(
-                        filter_stdout.as_ref().unwrap().as_file().as_raw_fd(),
-                        libc::STDOUT_FILENO,
-                    );
-                    libc::dup2(
-                        filter_stderr.as_ref().unwrap().as_file().as_raw_fd(),
-                        libc::STDERR_FILENO,
-                    );
-                } else {
-                    libc::close(from_read_fd);
-                    if capture_output {
-                        libc::dup2(from_write_fd, libc::STDOUT_FILENO);
-                    }
-                    libc::dup2(from_write_fd, libc::STDERR_FILENO);
-                    libc::close(from_write_fd);
-                }
+    let should_pipe = input.is_some();
+    let filter_mode = staging.is_some();
 
-                if should_pipe {
-                    libc::dup2(to_read_fd, libc::STDIN_FILENO);
-                    libc::close(to_read_fd);
-                    libc::close(to_write_fd);
-                }
+    SHOULD_PIPE.store(should_pipe, Ordering::SeqCst);
 
-                let shell_cstr = std::ffi::CString::new(shell.as_str()).unwrap();
-                let shell_tail = std::ffi::CString::new(crate::utils::tail(&shell)).unwrap();
-                let minus_c = std::ffi::CString::new("-c").unwrap();
-                let cmd_cstr = std::ffi::CString::new(cmd_str).unwrap();
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
 
-                libc::execl(
-                    shell_cstr.as_ptr(),
-                    shell_tail.as_ptr(),
-                    minus_c.as_ptr(),
-                    cmd_cstr.as_ptr(),
-                    std::ptr::null::<libc::c_char>(),
-                );
-                libc::_exit(6);
-            }
-        }
-
-        // Parent
-        if !filter_mode {
-            unsafe {
-                libc::close(from_write_fd);
-            }
-        }
-
-        if pid < 0 {
+    // Non-filter commands stream captured output directly into the editor.
+    let (from_read_fd, from_write_fd) = if filter_mode {
+        (-1, -1)
+    } else {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
             statusline(
                 MessageType::Alert,
-                &format!("Could not fork: {}", io::Error::last_os_error()),
+                &format!("Could not create pipe: {}", io::Error::last_os_error()),
+            );
+            return None;
+        }
+        (fds[0], fds[1])
+    };
+
+    // Create to_fd pipe (input to command) if piping
+    let (to_read_fd, to_write_fd) = if should_pipe {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not create pipe: {}", io::Error::last_os_error()),
             );
             if !filter_mode {
                 unsafe {
                     libc::close(from_read_fd);
+                    libc::close(from_write_fd);
                 }
             }
-            if should_pipe {
-                unsafe {
+            return None;
+        }
+        (fds[0], fds[1])
+    } else {
+        (-1, -1)
+    };
+
+    statusbar("Executing...");
+    let mut session = match CommandSession::start(!capture_output) {
+        Ok(session) => session,
+        Err(error) => {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not prepare command session: {}", error),
+            );
+            unsafe {
+                if !filter_mode {
+                    libc::close(from_read_fd);
+                    libc::close(from_write_fd);
+                }
+                if should_pipe {
                     libc::close(to_read_fd);
                     libc::close(to_write_fd);
                 }
             }
-            return;
+            return None;
         }
+    };
 
-        PID_OF_COMMAND.store(pid, Ordering::SeqCst);
+    // Fork the child process
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // Child process
         unsafe {
-            // Also set the group from the parent to close the child-side race.
-            libc::setpgid(pid, pid);
-        }
-
-        // If the command starts with "|", pipe buffer or region to the command.
-        let pid_sender;
-        if should_pipe {
-            pid_sender = unsafe { libc::fork() };
-            if pid_sender == 0 {
-                // Child sender process
-                unsafe {
-                    libc::signal(libc::SIGINT, libc::SIG_DFL);
-                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                    libc::close(to_read_fd);
-                }
-                send_snapshot(command_input.as_deref().unwrap_or_default(), to_write_fd);
-            }
-
-            if pid_sender < 0 {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not fork: {}", io::Error::last_os_error()),
+            libc::setpgid(0, 0);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            if filter_mode {
+                libc::dup2(
+                    staging.unwrap().output.as_file().as_raw_fd(),
+                    libc::STDOUT_FILENO,
                 );
+                libc::dup2(
+                    staging.unwrap().diagnostics.as_file().as_raw_fd(),
+                    libc::STDERR_FILENO,
+                );
+            } else {
+                libc::close(from_read_fd);
+                if capture_output {
+                    libc::dup2(from_write_fd, libc::STDOUT_FILENO);
+                }
+                libc::dup2(from_write_fd, libc::STDERR_FILENO);
+                libc::close(from_write_fd);
             }
 
-            if pid_sender > 0 {
-                PID_OF_SENDER.store(pid_sender, Ordering::SeqCst);
+            if should_pipe {
+                libc::dup2(to_read_fd, libc::STDIN_FILENO);
+                libc::close(to_read_fd);
+                libc::close(to_write_fd);
             }
+
+            let shell_cstr = std::ffi::CString::new(shell.as_str()).unwrap();
+            let shell_tail = std::ffi::CString::new(crate::utils::tail(&shell)).unwrap();
+            let minus_c = std::ffi::CString::new("-c").unwrap();
+            let cmd_cstr = std::ffi::CString::new(command).unwrap();
+
+            libc::execl(
+                shell_cstr.as_ptr(),
+                shell_tail.as_ptr(),
+                minus_c.as_ptr(),
+                cmd_cstr.as_ptr(),
+                std::ptr::null::<libc::c_char>(),
+            );
+            libc::_exit(6);
+        }
+    }
+
+    // Parent
+    if !filter_mode {
+        unsafe {
+            libc::close(from_write_fd);
+        }
+    }
+
+    if pid < 0 {
+        statusline(
+            MessageType::Alert,
+            &format!("Could not fork: {}", io::Error::last_os_error()),
+        );
+        if !filter_mode {
+            unsafe {
+                libc::close(from_read_fd);
+            }
+        }
+        if should_pipe {
             unsafe {
                 libc::close(to_read_fd);
                 libc::close(to_write_fd);
             }
+        }
+        return None;
+    }
+
+    PID_OF_COMMAND.store(pid, Ordering::SeqCst);
+    unsafe {
+        // Also set the group from the parent to close the child-side race.
+        libc::setpgid(pid, pid);
+    }
+
+    // If the command starts with "|", pipe buffer or region to the command.
+    let pid_sender;
+    if should_pipe {
+        pid_sender = unsafe { libc::fork() };
+        if pid_sender == 0 {
+            // Child sender process
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                libc::close(to_read_fd);
+            }
+            send_snapshot(input.as_deref().unwrap_or_default(), to_write_fd);
+        }
+
+        if pid_sender < 0 {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not fork: {}", io::Error::last_os_error()),
+            );
+        }
+
+        if pid_sender > 0 {
+            PID_OF_SENDER.store(pid_sender, Ordering::SeqCst);
+        }
+        unsafe {
+            libc::close(to_read_fd);
+            libc::close(to_write_fd);
+        }
+    } else {
+        pid_sender = -1;
+    }
+
+    // Ordinary execute commands insert their output.  Filters keep stdout
+    // staged until the child and input-sender have both succeeded.
+    let mut output_was_ingrafted = false;
+    let mut held_back = Vec::new();
+    if !filter_mode {
+        let mut stream = unsafe { File::from_raw_fd(from_read_fd) };
+        if capture_output {
+            output_was_ingrafted = read_file_impl(stream, false, "pipe", true);
         } else {
-            pid_sender = -1;
-        }
-
-        // Ordinary execute commands insert their output.  Filters keep stdout
-        // staged until the child and input-sender have both succeeded.
-        let output_was_ingrafted = if !filter_mode {
-            let stream = unsafe { File::from_raw_fd(from_read_fd) };
-            read_file_impl(stream, false, "pipe", true)
-        } else {
-            false
-        };
-
-        // Wait for processes
-        let (command_status, command_waited) = match wait_for_command(pid) {
-            Ok(status) => (status, true),
-            Err(error) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!("Could not wait for command: {}", error),
-                );
-                (0, false)
-            }
-        };
-
-        let mut sender_status: i32 = 0;
-        let mut sender_waited = !should_pipe;
-        if should_pipe && pid_sender > 0 {
-            match wait_for_command(pid_sender) {
-                Ok(status) => {
-                    sender_status = status;
-                    sender_waited = true;
-                }
-                Err(error) => statusline(
-                    MessageType::Alert,
-                    &format!("Could not wait for pipe sender: {}", error),
-                ),
-            }
-        }
-
-        session.resume_editor_terminal();
-        drop(session);
-
-        // Check exit status
-        let cmd_ok = command_waited
-            && libc::WIFEXITED(command_status)
-            && libc::WEXITSTATUS(command_status) == 0;
-        let cmd_signaled = libc::WIFSIGNALED(command_status);
-        let sender_ok = !should_pipe
-            || (pid_sender > 0
-                && sender_waited
-                && libc::WIFEXITED(sender_status)
-                && libc::WEXITSTATUS(sender_status) == 0);
-
-        if !cmd_ok {
-            if cmd_signaled {
-                statusline(MessageType::Alert, "Cancelled");
-            } else {
-                let err_detail = if filter_mode {
-                    let mut bytes = Vec::new();
-                    if let Some(diagnostics) = filter_stderr.as_mut() {
-                        let _ = diagnostics.as_file_mut().seek(SeekFrom::Start(0));
-                        let _ = diagnostics
-                            .as_file_mut()
-                            .take(16 * 1024)
-                            .read_to_end(&mut bytes);
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    text.lines().next().unwrap_or("---").to_string()
-                } else {
-                    // Try to extract an error message from the inserted output.
-                    with_state(|s| {
-                        s.openfile
-                            .as_ref()
-                            .and_then(|of| of.current.as_ref())
-                            .and_then(|c| {
-                                let b = c.borrow();
-                                b.prev.as_ref().and_then(|pw| pw.upgrade()).map(|prev| {
-                                    let pb = prev.borrow();
-                                    if let Some(pos) = pb
-                                        .data
-                                        .as_bytes()
-                                        .windows(2)
-                                        .position(|window| window == b": ")
-                                    {
-                                        String::from_utf8_lossy(&pb.data.as_bytes()[pos + 2..])
-                                            .into_owned()
-                                    } else {
-                                        "---".to_string()
-                                    }
-                                })
-                            })
-                            .unwrap_or_else(|| "---".to_string())
-                    })
-                };
-                statusline(MessageType::Alert, &format!("Error: {}", err_detail));
-            }
-        } else if !sender_ok {
-            statusline(MessageType::Alert, "Piping failed");
-        } else if filter_mode {
-            let output = filter_stdout.as_ref().expect("filter stdout staging");
-            let output_path = output.path().to_string_lossy().into_owned();
-            let action = if input_was_marked {
-                UndoType::Cut
-            } else {
-                UndoType::CutToEof
-            };
-            if crate::text::replace_buffer(&output_path, action, "filtering") {
-                if let Some(lineno) = was_lineno {
-                    crate::search::goto_line_posx(lineno, 0);
-                }
-                update_undo(UndoType::CoupleEnd);
-            } else {
-                statusline(MessageType::Alert, "Could not apply filter output");
-            }
-        }
-
-        // If there was an error, undo and discard what the command did.
-        let last_msg = state().lastmessage;
-        if output_was_ingrafted && last_msg == MessageType::Alert {
-            do_undo();
-            let current_undo = with_state(|s| {
-                s.openfile
-                    .as_ref()
-                    .map(|of| of.current_undo)
-                    .unwrap_or(std::ptr::null_mut())
-            });
-            discard_until(current_undo);
+            // The screen belongs to the command now, so report on this later.
+            let _ = stream.read_to_end(&mut held_back);
         }
     }
-    #[cfg(not(unix))]
-    {
-        statusline(
-            MessageType::Alert,
-            "Command execution not supported on this platform",
-        );
+
+    // Wait for processes
+    let (command_status, command_waited) = match wait_for_command(pid) {
+        Ok(status) => (status, true),
+        Err(error) => {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not wait for command: {}", error),
+            );
+            (0, false)
+        }
+    };
+
+    let mut sender_status: i32 = 0;
+    let mut sender_waited = !should_pipe;
+    if should_pipe && pid_sender > 0 {
+        match wait_for_command(pid_sender) {
+            Ok(status) => {
+                sender_status = status;
+                sender_waited = true;
+            }
+            Err(error) => statusline(
+                MessageType::Alert,
+                &format!("Could not wait for pipe sender: {}", error),
+            ),
+        }
+    }
+
+    session.resume_editor_terminal();
+    drop(session);
+    if !capture_output {
+        output_was_ingrafted = read_file_impl(io::Cursor::new(held_back), false, "pipe", true);
+    }
+
+    // Check exit status
+    let cmd_ok =
+        command_waited && libc::WIFEXITED(command_status) && libc::WEXITSTATUS(command_status) == 0;
+    let cmd_signaled = libc::WIFSIGNALED(command_status);
+    let sender_ok = !should_pipe
+        || (pid_sender > 0
+            && sender_waited
+            && libc::WIFEXITED(sender_status)
+            && libc::WEXITSTATUS(sender_status) == 0);
+
+    Some(CommandOutcome {
+        cancelled: cmd_signaled,
+        succeeded: cmd_ok,
+        input_was_sent: sender_ok,
+        output_was_ingrafted,
+        complaint: if cmd_ok || filter_mode {
+            String::new()
+        } else {
+            complaint_in_buffer()
+        },
+    })
+}
+
+/// Pick the most telling line from the output of a command that failed: the last
+/// one.  But when cmd.exe does not know a command, it says so in two lines, and
+/// the second makes no sense on its own.
+#[cfg(all(not(feature = "tiny"), any(windows, test)))]
+fn complaint_in_output(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(last) = lines.last() else {
+        return "---".to_string();
+    };
+    match last.split_once(": ") {
+        Some((_, message)) => message.to_string(),
+        None if lines.len() == 2 => lines[0].to_string(),
+        None => last.to_string(),
+    }
+}
+
+/// The counterpart of the above for Windows, where there is no fork().  A thread
+/// feeds the command, and output goes into the buffer only when all went well.
+#[cfg(all(not(feature = "tiny"), windows))]
+fn run_command(
+    command: &str,
+    input: Option<Vec<u8>>,
+    staging: Option<&FilterStaging>,
+    capture_output: bool,
+) -> Option<CommandOutcome> {
+    use crate::winproc::{ConsoleSession, shell_command, spawn_in_job};
+
+    statusbar("Executing...");
+    let session = ConsoleSession::start(!capture_output);
+
+    let result = (|| {
+        let mut shell = shell_command(command)?;
+        let mut from_command = None;
+        if let Some(staging) = staging {
+            shell.stdout(staging.output.as_file().try_clone()?);
+            shell.stderr(staging.diagnostics.as_file().try_clone()?);
+        } else {
+            let (reader, writer) = io::pipe()?;
+            if capture_output {
+                shell.stdout(writer.try_clone()?);
+            }
+            shell.stderr(writer);
+            from_command = Some(reader);
+        }
+
+        let mut to_command = None;
+        if input.is_some() {
+            let (reader, writer) = io::pipe()?;
+            shell.stdin(reader);
+            to_command = Some(writer);
+        } else {
+            // The command must not take the keys that are meant for the editor.
+            shell.stdin(std::process::Stdio::null());
+        }
+
+        let mut child = spawn_in_job(&mut shell)?;
+        // Close our copies of the pipe ends that the command is using.
+        drop(shell);
+
+        let sender = input
+            .zip(to_command)
+            .map(|(text, mut tube)| std::thread::spawn(move || tube.write_all(&text).is_ok()));
+        let mut output = Vec::new();
+        if let Some(mut reader) = from_command {
+            reader.read_to_end(&mut output)?;
+        }
+        let succeeded = child.wait()?.success();
+        let input_was_sent = sender.is_none_or(|thread| thread.join().unwrap_or(false));
+        Ok::<_, io::Error>((succeeded, input_was_sent, output))
+    })();
+
+    let cancelled = session.was_cancelled();
+    drop(session);
+
+    let (succeeded, input_was_sent, output) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            statusline(
+                MessageType::Alert,
+                &format!("Could not run command: {}", error),
+            );
+            return None;
+        }
+    };
+    let all_went_well = succeeded && input_was_sent && !cancelled;
+    Some(CommandOutcome {
+        cancelled,
+        succeeded,
+        input_was_sent,
+        output_was_ingrafted: staging.is_none()
+            && all_went_well
+            && read_file_impl(io::Cursor::new(&output), false, "pipe", true),
+        complaint: complaint_in_output(&output),
+    })
+}
+
+#[cfg(all(not(feature = "tiny"), not(any(unix, windows))))]
+fn run_command(
+    _command: &str,
+    _input: Option<Vec<u8>>,
+    _staging: Option<&FilterStaging>,
+    _capture_output: bool,
+) -> Option<CommandOutcome> {
+    statusline(
+        MessageType::Alert,
+        "Command execution not supported on this platform",
+    );
+    None
+}
+
+/* C: void execute_command(const char *command)
+ * Execute the given command in a shell. */
+#[cfg(not(feature = "tiny"))]
+pub fn execute_command(command: &str) {
+    // One leading pipe symbol means: replace the text with what the command
+    // makes of it.  Two mean: let the output go to the terminal.
+    let (should_pipe, capture_output, command) = if let Some(rest) = command.strip_prefix("||") {
+        (true, false, rest)
+    } else if let Some(rest) = command.strip_prefix('|') {
+        (true, true, rest)
+    } else {
+        (false, true, command)
+    };
+    let filter_mode = should_pipe && capture_output;
+
+    let was_lineno = with_state(|s| {
+        s.openfile
+            .as_ref()
+            .filter(|buffer| buffer.mark.is_none())
+            .and_then(|buffer| buffer.current.as_ref())
+            .map(|line| line.borrow().lineno)
+    });
+    let input_was_marked = should_pipe
+        && with_state(|s| {
+            s.openfile
+                .as_ref()
+                .and_then(|buffer| buffer.mark.as_ref())
+                .is_some()
+        });
+    let input = should_pipe.then(command_input_snapshot);
+
+    let mut staging = None;
+    if filter_mode {
+        staging = FilterStaging::set_up();
+        if staging.is_none() {
+            return;
+        }
+    }
+
+    let Some(outcome) = run_command(command, input, staging.as_ref(), capture_output) else {
+        return;
+    };
+
+    if outcome.cancelled {
+        statusline(MessageType::Alert, "Cancelled");
+    } else if !outcome.succeeded {
+        let complaint = match staging.as_mut() {
+            Some(staging) => staging.complaint(),
+            None => outcome.complaint,
+        };
+        statusline(MessageType::Alert, &format!("Error: {}", complaint));
+    } else if !outcome.input_was_sent {
+        statusline(MessageType::Alert, "Piping failed");
+    } else if let Some(staging) = staging.as_ref() {
+        let output_path = staging.output.path().to_string_lossy().into_owned();
+        let action = if input_was_marked {
+            UndoType::Cut
+        } else {
+            UndoType::CutToEof
+        };
+        if crate::text::replace_buffer(&output_path, action, "filtering") {
+            if let Some(lineno) = was_lineno {
+                crate::search::goto_line_posx(lineno, 0);
+            }
+            update_undo(UndoType::CoupleEnd);
+        } else {
+            statusline(MessageType::Alert, "Could not apply filter output");
+        }
+    }
+
+    // If there was an error, undo and discard what the command did.
+    let last_msg = state().lastmessage;
+    if outcome.output_was_ingrafted && last_msg == MessageType::Alert {
+        do_undo();
+        let current_undo = with_state(|s| {
+            s.openfile
+                .as_ref()
+                .map(|of| of.current_undo)
+                .unwrap_or(std::ptr::null_mut())
+        });
+        discard_until(current_undo);
     }
 }
 
@@ -6081,7 +6250,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, not(feature = "tiny")))]
+    #[cfg(not(feature = "tiny"))]
     fn install_test_buffer(lines: &[&str]) -> Vec<crate::definitions::LinePtr> {
         use super::{make_new_buffer, make_new_node};
         use crate::global::{state, with_state_mut};
@@ -7256,7 +7425,60 @@ mod tests {
         assert!(!SHOULD_PIPE.load(Ordering::SeqCst));
     }
 
-    #[cfg(all(unix, not(feature = "tiny")))]
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn the_most_telling_line_of_a_failed_command_is_shown() {
+        use super::complaint_in_output;
+
+        for (output, expected) in [
+            ("", "---"),
+            ("\r\n", "---"),
+            ("File Not Found\r\n", "File Not Found"),
+            (
+                "'foo' is not recognized as an internal or external command,\r\n\
+                 operable program or batch file.\r\n",
+                "'foo' is not recognized as an internal or external command,",
+            ),
+            ("one\ntwo\nthe last one\n\n", "the last one"),
+            ("output\nfoo: No such file\n", "No such file"),
+        ] {
+            assert_eq!(complaint_in_output(output.as_bytes()), expected);
+        }
+    }
+
+    #[cfg(not(feature = "tiny"))]
+    #[test]
+    fn only_on_windows_a_command_gets_the_line_endings_of_the_file() {
+        use super::{FormatType, command_input_snapshot};
+        use crate::global::with_state_mut;
+
+        let nodes = install_test_buffer(&["alpha", "beta", ""]);
+        with_state_mut(|editor| {
+            editor.openfile.as_mut().unwrap().fmt = FormatType::DosFile;
+        });
+        let expected = if cfg!(windows) {
+            "alpha\r\nbeta\r\n"
+        } else {
+            "alpha\nbeta\n"
+        };
+        assert_eq!(command_input_snapshot(), expected.as_bytes());
+
+        with_state_mut(|editor| {
+            let buffer = editor.openfile.as_mut().unwrap();
+            buffer.mark = Some(nodes[0].clone());
+            buffer.mark_x = 2;
+            buffer.current = Some(nodes[1].clone());
+            buffer.current_x = 2;
+        });
+        let expected = if cfg!(windows) {
+            "pha\r\nbe"
+        } else {
+            "pha\nbe"
+        };
+        assert_eq!(command_input_snapshot(), expected.as_bytes());
+    }
+
+    #[cfg(not(feature = "tiny"))]
     #[test]
     fn command_snapshot_uses_marked_region_or_full_buffer() {
         use super::command_input_snapshot;
@@ -7275,7 +7497,7 @@ mod tests {
         assert_eq!(command_input_snapshot(), b"pha\nbe");
     }
 
-    #[cfg(all(unix, not(feature = "tiny"), feature = "multibuffer"))]
+    #[cfg(all(not(feature = "tiny"), feature = "multibuffer"))]
     #[test]
     fn multibuffer_pipe_takes_input_from_the_previous_buffer() {
         use super::{command_input_snapshot, make_new_buffer};
