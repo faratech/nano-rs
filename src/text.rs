@@ -2037,148 +2037,23 @@ pub fn do_enter() {
 // Section 7: inject — insert string at cursor
 // ---------------------------------------------------------------------------
 
-/* C: void inject(char *buf, size_t buf_len) */
+/// Insert the given text at the cursor, never splitting a character.
 pub fn inject<T: AsRef<[u8]> + ?Sized>(buf: &T, buf_len: usize) {
     let bytes = buf.as_ref();
     let insertion_end = safe_edit_boundary(bytes, buf_len.min(bytes.len()));
-    let raw_insertion = &bytes[..insertion_end];
-    if raw_insertion.is_empty() {
+    if insertion_end == 0 {
         return;
     }
-    let insertion = LineData::from_external(raw_insertion);
 
-    let (current_line, requested_x) = with_state(|s| {
-        let f = s.openfile.as_ref().expect("an open buffer");
-        (f.current.clone().expect("a current line"), f.current_x)
-    });
-
-    // Keep malformed restored state or a partially ported caller from making
-    // splitting a valid UTF-8 scalar or leaving the cursor beyond end-of-line.
-    let current_x = {
-        let line = current_line.borrow();
-        safe_edit_boundary(&line.data, requested_x)
-    };
-    if current_x != requested_x {
-        with_state_mut(|s| {
-            if let Some(ref mut f) = s.openfile {
-                f.current_x = current_x;
-            }
-        });
-    }
-
-    #[cfg(not(feature = "tiny"))]
-    let continues_previous_add = with_state(|s| {
-        let Some(f) = s.openfile.as_ref() else {
-            return false;
-        };
-        if f.last_action != UndoType::Add || f.current_undo.is_null() {
-            return false;
-        }
-
-        let lineno = current_line.borrow().lineno;
-        // SAFETY: current_undo points into this buffer's owned undo chain.  A
-        // non-null pointer paired with last_action == Add is the active record.
-        let undo = unsafe { &*f.current_undo };
-        undo.r#type == UndoType::Add && undo.tail_lineno == lineno && undo.tail_x == current_x
-    });
-
-    #[cfg(not(feature = "tiny"))]
-    {
-        if !continues_previous_add {
-            add_undo(UndoType::Add, None);
-        }
-    }
-
-    {
-        let mut node = current_line.borrow_mut();
-        let mut data = node.data.clone();
-        if current_x <= data.len() {
-            data.insert_str(current_x, &insertion);
-        } else {
-            data.push_str(&insertion);
-        }
-        node.data = data;
-    }
-
-    let insertion_len = insertion.len();
-    let insertion_chars = mbstrlen(&insertion);
-    let new_x = current_x + insertion_len;
     with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            f.current_x = new_x;
-            f.totsize += insertion_chars;
-        }
-    });
-
-    // Adjust mark if it is on the current line at or after the insertion point.
-    #[cfg(not(feature = "tiny"))]
-    {
-        let mark_adjust = with_state(|s| {
-            let f = s.openfile.as_ref()?;
-            let mark = f.mark.as_ref()?;
-            if mark.as_ptr() == current_line.as_ptr() && f.mark_x > current_x {
-                Some(f.mark_x + insertion_len)
-            } else {
-                None
-            }
-        });
-        if let Some(new_mark_x) = mark_adjust {
-            with_state_mut(|s| {
-                if let Some(ref mut f) = s.openfile {
-                    f.mark_x = new_mark_x;
-                }
-            });
-        }
-    }
-
-    // Handle magic last line.
-    let (is_filebot, no_newlines) = with_state(|s| {
-        let f = s.openfile.as_ref().expect("an open buffer");
-        let is_bot =
-            f.filebot.as_ref().map(|b| b.as_ptr()) == f.current.as_ref().map(|c| c.as_ptr());
-        (
-            is_bot,
-            s.flags[flag_index(NO_NEWLINES)] & flag_mask(NO_NEWLINES) != 0,
-        )
-    });
-
-    if is_filebot && !no_newlines {
-        new_magicline();
-        #[cfg(not(feature = "tiny"))]
+        if let Some(f) = s.openfile.as_mut()
+            && let Some(line) = f.current.clone()
         {
-            let ptr = with_state(|s| s.openfile.as_ref().map(|f| f.current_undo))
-                .unwrap_or(std::ptr::null_mut());
-            if !ptr.is_null() {
-                unsafe {
-                    (*ptr).xflags |= INCLUDED_LAST_LINE;
-                }
-            }
-        }
-    }
-
-    let new_placewewant = xplustabs();
-    with_state_mut(|s| {
-        if let Some(ref mut f) = s.openfile {
-            f.placewewant = new_placewewant;
+            f.current_x = safe_edit_boundary(&line.borrow().data, f.current_x);
         }
     });
 
-    #[cfg(not(feature = "tiny"))]
-    update_undo(UndoType::Add);
-
-    #[cfg(feature = "color")]
-    {
-        let cur_line = with_state(|s| s.openfile.as_ref().and_then(|f| f.current.clone()));
-        if let Some(ref ln) = cur_line {
-            check_the_multis(ln);
-        }
-    }
-
-    set_modified();
-
-    with_state_mut(|s| {
-        s.refresh_needed = true;
-    });
+    crate::nano::inject(&bytes[..insertion_end]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3496,6 +3371,22 @@ pub fn justify_text(whole_buffer: bool) {
             let (sl, sx, el, ex) = {
                 // Adjust region: recede over blanks at start, advance over blanks at end.
                 let (s_lineno, mut sx_v, e_lineno, mut ex_v) = get_region();
+
+                // When the marked region is empty, do nothing.
+                if s_lineno == e_lineno && sx_v == ex_v {
+                    statusline(MessageType::Ahem, tr!("Selection is empty"));
+                    let undotop_next_ptr = with_state(|s| {
+                        s.openfile
+                            .as_ref()
+                            .and_then(|f| f.undotop.as_deref())
+                            .and_then(|u| u.next.as_deref())
+                            .map(|b| b as *const UndoStruct)
+                            .unwrap_or(std::ptr::null())
+                    });
+                    discard_until(undotop_next_ptr);
+                    return;
+                }
+
                 let (Some(sl_ptr), Some(el_ptr)) = (
                     get_line_from_number(s_lineno as isize),
                     get_line_from_number(e_lineno as isize),
@@ -3530,20 +3421,6 @@ pub fn justify_text(whole_buffer: bool) {
 
                 (sl_ptr, sx_v, el_ptr, ex_v)
             };
-
-            if sl.as_ptr() == el.as_ptr() && sx == ex {
-                statusline(MessageType::Ahem, tr!("Selection is empty"));
-                let undotop_next_ptr = with_state(|s| {
-                    s.openfile
-                        .as_ref()
-                        .and_then(|f| f.undotop.as_deref())
-                        .and_then(|u| u.next.as_deref())
-                        .map(|b| b as *const UndoStruct)
-                        .unwrap_or(std::ptr::null())
-                });
-                discard_until(undotop_next_ptr);
-                return;
-            }
 
             // Find the sample line for leading-part determination.
             let mut sampleline = sl.clone();
@@ -3709,8 +3586,6 @@ pub fn justify_text(whole_buffer: bool) {
                         f.mark_x = bottom_x;
                     }
                 });
-            } else {
-                state_mut().focusing = false;
             }
 
             add_undo(UndoType::CoupleEnd, Some("justification"));
@@ -3765,14 +3640,16 @@ pub fn justify_text(whole_buffer: bool) {
         &mut linecount,
     );
 
-    #[cfg(not(feature = "tiny"))]
-    add_undo(UndoType::CoupleEnd, Some("justification"));
-
     set_cutbuffer(was_cutbuffer);
 
+    // Return to the original line before closing the undo couple, because
+    // that records where a redo puts the cursor.
     #[cfg(not(feature = "tiny"))]
-    if !has_mark && whole_buffer {
-        goto_line_posx(was_the_linenumber, 0);
+    {
+        if !has_mark && whole_buffer {
+            goto_line_posx(was_the_linenumber, 0);
+        }
+        add_undo(UndoType::CoupleEnd, Some("justification"));
     }
 
     if whole_buffer {
@@ -3868,6 +3745,7 @@ fn prepare_justify_region(
         });
         with_state_mut(|s| {
             if let Some(ref mut f) = s.openfile {
+                f.current = Some(firstline);
                 f.current_x = filebot_end;
             }
         });
@@ -3900,13 +3778,14 @@ fn prepare_justify_region(
     let start_x = 0usize;
 
     let (endline, end_x) = if whole_buffer {
-        let fb = with_state(|s| {
+        let filebot = with_state(|s| {
             s.openfile
                 .as_ref()
                 .and_then(|f| f.filebot.clone())
                 .expect("a bottom line")
         });
-        (fb, 0usize)
+        let end = filebot.borrow().data.len();
+        (filebot, end)
     } else {
         let mut el = startline.clone();
         for _ in 1..*linecount {
@@ -4585,114 +4464,48 @@ pub fn spell_check(tempfile_name: &str) {
 
     statusbar(tr!("Invoking spell checker..."));
 
-    // Run: cat tempfile | hunspell -l | sort -f | uniq
-    // (C reports tempfile/pipe failures via statusline ALERT and aborts.)
-    let hunspell_output = match std::fs::File::open(tempfile_name) {
-        Ok(f) => speller_command("hunspell")
-            .and_then(|mut hunspell| hunspell.arg("-l").stdin(Stdio::from(f)).output()),
-        Err(e) => {
+    // Use 'hunspell'; when that isn't installed, fall back to 'spell'.
+    let checked = std::fs::File::open(tempfile_name).and_then(|input| {
+        speller_command("hunspell")
+            .map(|mut hunspell| {
+                hunspell.arg("-l");
+                hunspell
+            })
+            .or_else(|_| speller_command("spell"))?
+            .stdin(input)
+            .output()
+    });
+    let (found_words, speller_failed) = match checked {
+        Ok(output) => (output.stdout, !output.status.success()),
+        Err(_) => (Vec::new(), true),
+    };
+
+    // Use -f to mix upper and lower case.  As sort reads all of its input
+    // before it writes anything, feeding it first cannot block.
+    let sorted = speller_command("sort").and_then(|mut sort| {
+        use std::io::Write;
+        let mut child = sort
+            .arg("-f")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&found_words)?;
+        }
+        child.wait_with_output()
+    });
+    let misspellings = match sorted {
+        Ok(output) if output.status.success() => output.stdout,
+        _ => {
             statusline(
                 MessageType::Alert,
-                &format!(tr!("Error invoking \"hunspell\": {}"), e),
+                &format!(tr!("Error invoking '{}'"), "sort"),
             );
             return;
         }
     };
-
-    let spell_output = match hunspell_output {
-        Ok(o) if o.status.success() || o.status.code().unwrap_or(-1) <= 1 => o.stdout,
-        _ => {
-            // Fall back to 'spell'.  The tempfile can legitimately have
-            // vanished between the two opens, so check again.
-            let infile = match std::fs::File::open(tempfile_name) {
-                Ok(f) => f,
-                Err(e) => {
-                    statusline(
-                        MessageType::Alert,
-                        &format!(tr!("Error invoking \"spell\": {}"), e),
-                    );
-                    return;
-                }
-            };
-            match speller_command("spell")
-                .and_then(|mut spell| spell.stdin(Stdio::from(infile)).output())
-            {
-                Ok(o) => o.stdout,
-                Err(e) => {
-                    statusline(
-                        MessageType::Alert,
-                        &format!(tr!("Error invoking \"spell\": {}"), e),
-                    );
-                    return;
-                }
-            }
-        }
-    };
-
-    // Sort the misspelled words.
-    let sort_output = {
-        use std::io::Write;
-        let mut sort_proc = match speller_command("sort").and_then(|mut sort| {
-            sort.arg("-f")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error invoking \"sort\": {}"), e),
-                );
-                return;
-            }
-        };
-        if let Some(ref mut stdin) = sort_proc.stdin {
-            let _ = stdin.write_all(&spell_output);
-        }
-        match sort_proc.wait_with_output() {
-            Ok(o) => o.stdout,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error reading from sort: {}"), e),
-                );
-                return;
-            }
-        }
-    };
-
-    // Unique the sorted list.
-    let uniq_output = {
-        use std::io::Write;
-        let mut uniq_proc = match speller_command("uniq")
-            .and_then(|mut uniq| uniq.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn())
-        {
-            Ok(p) => p,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error invoking \"uniq\": {}"), e),
-                );
-                return;
-            }
-        };
-        if let Some(ref mut stdin) = uniq_proc.stdin {
-            let _ = stdin.write_all(&sort_output);
-        }
-        match uniq_proc.wait_with_output() {
-            Ok(o) => o.stdout,
-            Err(e) => {
-                statusline(
-                    MessageType::Alert,
-                    &format!(tr!("Error reading from uniq: {}"), e),
-                );
-                return;
-            }
-        }
-    };
-
-    let misspellings = String::from_utf8_lossy(&uniq_output);
+    let misspellings = String::from_utf8_lossy(&misspellings);
 
     // Save/restore flag states for case-sensitive forward non-regex search.
     let stash = state().flags;
@@ -4700,10 +4513,13 @@ pub fn spell_check(tempfile_name: &str) {
     UNSET!(BACKWARDS_SEARCH);
     UNSET!(USE_REGEXP);
 
-    for word in misspellings.split(|c| c == '\r' || c == '\n') {
-        if word.is_empty() {
+    let mut previous = "";
+    for word in misspellings.split(['\r', '\n']) {
+        // Offer each word just once.
+        if word.is_empty() || word == previous {
             continue;
         }
+        previous = word;
         if !fix_spello(word) {
             break;
         }
@@ -4711,7 +4527,15 @@ pub fn spell_check(tempfile_name: &str) {
 
     state_mut().flags = stash;
     state_mut().refresh_needed = true;
-    statusline(MessageType::Remark, tr!("Finished checking spelling"));
+
+    if speller_failed {
+        statusline(
+            MessageType::Alert,
+            &format!(tr!("Error invoking '{}'"), "spell"),
+        );
+    } else {
+        statusline(MessageType::Remark, tr!("Finished checking spelling"));
+    }
 }
 
 /* C: void do_spell(void) */
@@ -5663,6 +5487,7 @@ mod tests {
             s.flags[flag_index(NO_NEWLINES)] |= flag_mask(NO_NEWLINES);
             s.flags[flag_index(ZERO)] |= flag_mask(ZERO);
             s.editwincols = 80;
+            s.tabsize = 8;
             s.editwinrows = 24;
         });
         line
@@ -5690,6 +5515,7 @@ mod tests {
             s.flags[flag_index(NO_NEWLINES)] |= flag_mask(NO_NEWLINES);
             s.flags[flag_index(ZERO)] |= flag_mask(ZERO);
             s.editwincols = 80;
+            s.tabsize = 8;
             s.editwinrows = 24;
         });
         (first, second)

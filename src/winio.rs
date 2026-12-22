@@ -1450,6 +1450,9 @@ fn translate_key_event(ke: KeyEvent) {
                 push_keycode('\t' as i32);
             }
         }
+        KeyCode::BackTab => {
+            push_keycode(SHIFT_TAB as i32);
+        }
         KeyCode::Backspace => {
             if alt {
                 push_keycode(ESC);

@@ -1948,19 +1948,16 @@ pub fn inject(burst: &[u8]) {
     with_state_mut(|s| {
         let of = s.openfile.as_mut().expect("an open buffer");
         let cur = of.current.as_ref().expect("a current line").clone();
-        let mut b = cur.borrow_mut();
-        let safe_x = of.current_x.min(b.data.len());
+        let safe_x = of.current_x.min(cur.borrow().data.len());
         of.current_x = safe_x;
-        b.data.insert_bytes(safe_x, &data);
-        // Update mark position if needed.
+        cur.borrow_mut().data.insert_bytes(safe_x, &data);
+        // When the mark is to the right of the cursor, compensate its position.
         #[cfg(not(feature = "tiny"))]
+        if let Some(mark) = &of.mark
+            && LinePtr::ptr_eq(mark, &cur)
+            && of.current_x < of.mark_x
         {
-            if let Some(ref mark) = of.mark.clone() {
-                let mark_lineno = mark.borrow().lineno;
-                if mark_lineno == lineno as isize && of.current_x < of.mark_x {
-                    of.mark_x += count;
-                }
-            }
+            of.mark_x += count;
         }
     });
 
@@ -2269,6 +2266,16 @@ pub fn toggle_this(flag: u32) {
 // ---------------------------------------------------------------------------
 // process_a_keystroke — read in a keystroke and execute its command or insert
 // ---------------------------------------------------------------------------
+/// Whether both are the same node, or both are absent.
+#[cfg(not(feature = "tiny"))]
+fn same_line(one: Option<&LinePtr>, other: Option<&LinePtr>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => LinePtr::ptr_eq(one, other),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /* C: void process_a_keystroke(void) */
 pub fn process_a_keystroke() {
     // Read a keystroke.
@@ -2478,10 +2485,9 @@ pub fn process_a_keystroke() {
 
     // Save cursor position before executing.
     #[cfg(not(feature = "tiny"))]
-    let (was_current_lineno, was_x) = with_state(|s| {
+    let (was_current, was_x) = with_state(|s| {
         let of = s.openfile.as_ref().expect("an open buffer");
-        let lineno = of.current.as_ref().map(|c| c.borrow().lineno).unwrap_or(0);
-        (lineno, of.current_x)
+        (of.current.clone(), of.current_x)
     });
 
     // If Shift + movement, set the mark.
@@ -2515,16 +2521,20 @@ pub fn process_a_keystroke() {
             let of = s.openfile.as_ref().expect("an open buffer");
             (s.shift_held, of.softmark, of.mark.is_some())
         });
-        let (cur_lineno, cur_x) = with_state(|s| {
+        // Compare the lines themselves, not their numbers: a cut may put
+        // another line in the same place.
+        let (on_same_line, cur_x) = with_state(|s| {
             let of = s.openfile.as_ref().expect("an open buffer");
-            let ln = of.current.as_ref().map(|c| c.borrow().lineno).unwrap_or(0);
-            (ln, of.current_x)
+            (
+                same_line(of.current.as_ref(), was_current.as_ref()),
+                of.current_x,
+            )
         });
 
         if mark_some
             && softmark
             && !shift_held
-            && (cur_lineno != was_current_lineno || cur_x != was_x || wanted_to_move(func))
+            && (!on_same_line || cur_x != was_x || wanted_to_move(func))
         {
             with_state_mut(|s| {
                 if let Some(ref mut of) = s.openfile {
@@ -2532,18 +2542,15 @@ pub fn process_a_keystroke() {
                 }
                 s.refresh_needed = true;
             });
-        } else if cur_lineno != was_current_lineno {
+        } else if !on_same_line {
             state_mut().also_the_last = false;
         }
 
         // Update titlebar if mark state changed.
         let stateflags = ISSET!(STATEFLAGS);
         let mark_changed = with_state(|s| {
-            let cur_mark = s.openfile.as_ref().and_then(|of| of.mark.clone());
-            // Compare by lineno as a proxy for identity.
-            let old_lineno = was_mark.as_ref().map(|m| m.borrow().lineno).unwrap_or(-1);
-            let new_lineno = cur_mark.as_ref().map(|m| m.borrow().lineno).unwrap_or(-1);
-            old_lineno != new_lineno
+            let mark = s.openfile.as_ref().and_then(|of| of.mark.as_ref());
+            !same_line(mark, was_mark.as_ref())
         });
         if stateflags && mark_changed {
             winio::titlebar(None);
@@ -2737,7 +2744,7 @@ pub fn nano_main() {
     }
 
     // Set up locale / UTF-8 detection.
-    #[cfg(feature = "utf8")]
+    #[cfg(all(feature = "utf8", unix))]
     {
         // Use libc setlocale and check for UTF-8.
         unsafe {

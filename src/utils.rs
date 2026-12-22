@@ -429,7 +429,7 @@ pub fn get_page_start(column: usize) -> usize {
                 }
             } else if column > brink + editwincols.saturating_sub(cushion + 1) {
                 let pad = if jumpy { editwincols / 2 } else { cushion };
-                return column - editwincols + pad + 1;
+                return (column + pad + 1).saturating_sub(editwincols);
             } else {
                 return brink;
             }

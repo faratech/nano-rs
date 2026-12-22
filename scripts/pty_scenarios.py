@@ -29,7 +29,7 @@ UP, DOWN, RIGHT, LEFT = b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D"
 HOME, END, DELETE = b"\x1b[H", b"\x1b[F", b"\x1b[3~"
 ENTER, SAVE, WRITE_OUT, SEARCH = b"\r", b"\x13", b"\x0f", b"\x17"
 REPLACE, EXIT, HELP = b"\x1c", b"\x18", b"\x07"
-END_OF_FILE = b"\x1b/"
+END_OF_FILE, SPELL, CANCEL = b"\x1b/", b"\x1b[24~", b"\x03"
 
 
 def meta(key: str) -> bytes:
@@ -50,6 +50,8 @@ class Scenario:
     # Further files that must exist afterwards, relative to the work directory.
     others: dict[str, bytes] = field(default_factory=dict)
     check: Callable[["Run"], str | None] | None = None
+    # Shell scripts that nano finds first in its PATH.
+    tools: dict[str, str] = field(default_factory=dict)
     # Whether GNU nano must behave the same way.
     common: bool = True
     filename: str = "file.txt"
@@ -112,6 +114,22 @@ def scenarios() -> list[Scenario]:
             b"one\nXtwo\nthree\nfour\n",
             others={"out.txt": b"one\nt\n"},
         ),
+        Scenario("type-with-the-mark-on", b"abc\n", [RIGHT, MARK, b"X", SAVE], b"aXbc\n"),
+        Scenario(
+            "tab-wraps-the-line",
+            b"word " * 9 + b"\n",
+            [b"\t", SAVE],
+            b"\t" + b"word " * 6 + b"\n" + b"word " * 3 + b"\n",
+            args=["-I", "-b", "-r", "40"],
+        ),
+        Scenario(
+            "filter-keeps-the-line",
+            b"c\nb\na\n",
+            [DOWN, b"\x14", b"|sort" + ENTER, b"X", SAVE],
+            b"a\nXb\nc\n",
+            settle=0.5,
+        ),
+        Scenario("shift-tab-unindents", b"\tabc\n", [b"\x1b[Z", SAVE], b"abc\n"),
         Scenario("indent", b"abc\n", [RIGHT, meta("}"), SAVE], b"\tabc\n"),
         Scenario("unindent", b"\tabc\n", [RIGHT, meta("{"), b"X", SAVE], b"Xabc\n"),
         Scenario(
@@ -222,6 +240,19 @@ def scenarios() -> list[Scenario]:
             (b"word " * 18 + b"\n") * 2 + b"word word word word\n",
         ),
         Scenario(
+            "full-justify-without-final-newline",
+            b"one\ntwo\n\nthree\nfour",
+            [b"\x1bj", b"X", SAVE],
+            b"Xone two\n\nthree four",
+            args=["-I", "-L"],
+        ),
+        Scenario(
+            "redo-of-full-justify",
+            b"one\ntwo\n\nthree\nfour\n",
+            [DOWN, b"\x1bj", UNDO, REDO, b"X", SAVE],
+            b"one two\nX\nthree four\n",
+        ),
+        Scenario(
             "string-binding-keeps-its-order",
             b"\n",
             [b"\x1b=", SAVE],
@@ -255,6 +286,32 @@ def scenarios() -> list[Scenario]:
             b"abd\n",
         ),
         Scenario(
+            # The list of words does not fit in a pipe.
+            "spell-check-many-words",
+            b"aaa bbb aaa\n",
+            [SPELL, b"x" + ENTER, b"A", CANCEL, END, b"!", SAVE],
+            b"aaax bbb aaax!\n",
+            tools={"hunspell": "echo aaa; echo aaa; echo bbb; seq 100001 130000 | sed s/^/z/"},
+            settle=0.7,
+        ),
+        Scenario(
+            "spell-check-in-a-region",
+            b"teh teh bad teh\n",
+            [
+                RIGHT * 4 + MARK + RIGHT * 7,
+                SPELL,
+                b"x" + ENTER,
+                b"A",
+                b"y" + ENTER,
+                b"A",
+                b"!",
+                SAVE,
+            ],
+            b"teh tehy badx! teh\n",
+            tools={"hunspell": "echo teh; echo bad"},
+            settle=0.7,
+        ),
+        Scenario(
             "break-line-near-multiline-syntax",
             b"/* one\n two\n three */\nint x;\n",
             [DOWN, ENTER + b"typed ahead", SAVE],
@@ -280,7 +337,15 @@ def run_scenario(executable: str, case: Scenario) -> str | None:
             # For root, nano ignores $HOME, so name the file explicitly.
             (home / "nanorc").write_text(case.rcfile, encoding="ascii")
             args.insert(0, f"--rcfile={home / 'nanorc'}")
-        session = PtySession(executable, [*args, target.name], root, hermetic_env(home) | case.env)
+        env = hermetic_env(home) | case.env
+        if case.tools:
+            tooldir = Path(temp) / "tools"
+            tooldir.mkdir()
+            for name, body in case.tools.items():
+                (tooldir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="ascii")
+                (tooldir / name).chmod(0o755)
+            env["PATH"] = f"{tooldir}:{env.get('PATH') or os.defpath}"
+        session = PtySession(executable, [*args, target.name], root, env)
         run = Run(session, root, target)
         try:
             if not session.wait_for(PASTE_ENABLED, 10.0):

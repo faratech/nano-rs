@@ -3062,6 +3062,13 @@ pub fn execute_command(command: &str) {
         } else {
             command
         };
+        let was_lineno = with_state(|s| {
+            s.openfile
+                .as_ref()
+                .filter(|buffer| buffer.mark.is_none())
+                .and_then(|buffer| buffer.current.as_ref())
+                .map(|line| line.borrow().lineno)
+        });
         let input_was_marked = should_pipe
             && with_state(|s| {
                 s.openfile
@@ -3391,6 +3398,9 @@ pub fn execute_command(command: &str) {
                     UndoType::CutToEof
                 };
                 if crate::text::replace_buffer(&output_path, action, "filtering") {
+                    if let Some(lineno) = was_lineno {
+                        crate::search::goto_line_posx(lineno, 0);
+                    }
                     update_undo(UndoType::CoupleEnd);
                     statusline(MessageType::Remark, "Buffer has been filtered");
                 } else {
