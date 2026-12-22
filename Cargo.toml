@@ -69,6 +69,10 @@ embed-resource = "3"
 [dev-dependencies]
 proptest = "1"
 
+# Runs the editor in a pseudoconsole (tests/windows_console.rs).
+[target.'cfg(windows)'.dev-dependencies]
+portable-pty = "0.9"
+
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm-0.29.0" }
 
