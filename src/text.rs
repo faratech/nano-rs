@@ -3929,7 +3929,8 @@ pub fn construct_argument_list(command: &str, filename: &str) -> Vec<String> {
 #[cfg(any(feature = "speller", feature = "linter", feature = "formatter"))]
 fn split_windows_command(command: &str) -> Vec<String> {
     // The nanorc parser has taken off the quotes when there were no arguments.
-    if std::path::Path::new(command).is_file() {
+    let path = std::path::Path::new(command);
+    if path.is_absolute() && path.is_file() {
         return vec![command.to_string()];
     }
     let mut args = Vec::new();
